@@ -112,6 +112,10 @@ LangChain, CrewAI, AutoGen, LlamaIndex, Google ADK, MCP, Semantic Kernel (stub)
 
 ## Architecture
 
+<p align="center">
+  <img src="assets/architecture.svg" alt="AgentLens Architecture" width="840">
+</p>
+
 ```
 sdk/                # Python SDK (PyPI: agentlens-observe)
 sdk-ts/             # TypeScript SDK (npm: agentlens-observe)
