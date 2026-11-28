@@ -83,7 +83,14 @@ def _evaluate_single_rule(
     ).first()
     if last_event:
         from datetime import datetime, timezone
-        delta = (datetime.now(timezone.utc) - last_event.created_at).total_seconds()
+
+        now_utc = datetime.now(timezone.utc)
+        if now_utc.tzinfo is None:
+            now_utc = now_utc.replace(tzinfo=timezone.utc)
+        event_ts = last_event.created_at
+        if event_ts.tzinfo is None:
+            event_ts = event_ts.replace(tzinfo=timezone.utc)
+        delta = (now_utc - event_ts).total_seconds()
         if delta < 60:
             return None
 

@@ -227,10 +227,8 @@ class TestDoEvaluateEdgeCases:
         from sqlmodel import select as _select
         from unittest.mock import patch as _patch
 
-        # Use a fixed naive "now" — 5 seconds after the event was created
-        # Both times are naive so subtraction works, delta = 5 < 60 → cooldown
-        fixed_naive_event_time = datetime(2026, 1, 1, 12, 0, 0)  # naive
-        fixed_naive_now = datetime(2026, 1, 1, 12, 0, 5)  # 5s later
+        fixed_event_time = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+        fixed_now = datetime(2026, 1, 1, 12, 0, 5, tzinfo=timezone.utc)  # 5s later
 
         recent_event = AlertEvent(
             id=str(_uuid.uuid4()),
@@ -241,7 +239,7 @@ class TestDoEvaluateEdgeCases:
             value=1.0,
             threshold=0.001,
             message="prior",
-            created_at=fixed_naive_event_time,
+            created_at=fixed_event_time,
         )
         with Session(engine) as session:
             session.add(recent_event)
@@ -250,7 +248,7 @@ class TestDoEvaluateEdgeCases:
         class _FakeDatetime(datetime):
             @classmethod
             def now(cls, tz=None):
-                return fixed_naive_now  # 5s after event: delta=5 < 60 → cooldown fires
+                return fixed_now  # 5s after event: delta=5 < 60 → cooldown fires
 
         with Session(engine) as session:
             trace_obj = session.get(TraceModel, trace_id)
@@ -262,6 +260,44 @@ class TestDoEvaluateEdgeCases:
                 result = _evaluate_single_rule(session, rule, trace_obj, spans_obj)
 
         assert result is None  # skipped due to cooldown (delta=5 < 60)
+
+    def test_cooldown_roundtrip_sqlite_without_mock_datetime(self, test_db):
+        """Real SQLite round-tripped AlertEvent (naive on read) triggers cooldown without TypeError."""
+        from storage import create_trace
+        from alert_storage import create_alert_rule, create_alert_event
+        from alert_evaluator import _do_evaluate
+        import uuid as _uuid
+
+        agent_name = "cd_sqlite_agent"
+        trace_id = str(_uuid.uuid4())
+        create_trace(trace_id, agent_name, [
+            {"span_id": str(_uuid.uuid4()), "name": "op", "type": "llm_call",
+             "start_ms": 100, "end_ms": 200,
+             "cost": {"model": "gpt-4o", "input_tokens": 50, "output_tokens": 20, "usd": 1.0}},
+        ])
+
+        rule = create_alert_rule({
+            "name": "SQLite Cooldown Rule",
+            "agent_name": agent_name,
+            "metric": "cost",
+            "operator": "gt",
+            "threshold": 0.001,
+            "mode": "absolute",
+            "window_size": 10,
+        })
+
+        create_alert_event({
+            "rule_id": rule.id,
+            "trace_id": trace_id,
+            "agent_name": agent_name,
+            "metric": "cost",
+            "value": 1.0,
+            "threshold": 0.001,
+            "message": "initial alert",
+        })
+
+        # Second evaluation happens immediately (< 60s) and reads a naive SQLite datetime row
+        assert _do_evaluate(trace_id, agent_name) == []
 
 
 # ── _get_baseline_avg ─────────────────────────────────────────────────────────
