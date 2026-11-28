@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="280" viewBox="0 0 800 280" role="img" aria-label="AgentLens 60-second quickstart demo">
+  <rect width="800" height="280" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+  <rect width="800" height="36" rx="12" fill="#161b22"/>
+  <rect y="24" width="800" height="12" fill="#161b22"/>
+  <circle cx="22" cy="18" r="6" fill="#ff5f56"/>
+  <circle cx="42" cy="18" r="6" fill="#ffbd2e"/>
+  <circle cx="62" cy="18" r="6" fill="#27c93f"/>
+  <text x="400" y="23" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13">AgentLens — Chrome DevTools for AI Agents</text>
+  <text x="24" y="68" fill="#79c0ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14">$ pip install agentlens-observe &amp;&amp; docker compose up</text>
+  <text x="24" y="96" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13">  Dashboard: http://localhost:3000  |  Ingest API: http://localhost:8000</text>
+  <text x="24" y="132" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14">  trace_9f2a · my_agent ("refund order #4821")              214ms   $0.0041</text>
+  <text x="24" y="160" fill="#7ee787" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13">   ├─ [OK]   mcp.tools/call   orders.lookup(id=4821)         38ms</text>
+  <text x="24" y="188" fill="#f85149" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13">   └─ [FAIL] span("refund")   422 Missing idempotency_key   176ms</text>
+  <text x="24" y="220" fill="#ffa657" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13">   Autopsy → inject UUID idempotency_key in tool wrapper · Replay in sandbox</text>
+  <text x="24" y="252" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13">Python · TypeScript · .NET · Go  |  Zero-config MCP tracing (patch_mcp())</text>
+</svg>

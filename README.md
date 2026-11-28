@@ -30,6 +30,8 @@ AgentLens records every step of your agent's execution and lets you **replay, de
 
 ## Get Started in 60 Seconds
 
+<p align="center"><img src="assets/quickstart-demo.svg" alt="AgentLens Quickstart" width="800"></p>
+
 ```bash
 pip install agentlens-observe
 docker compose up  # Dashboard at http://localhost:3000
