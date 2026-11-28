@@ -27,6 +27,7 @@ from plugin_loader import load_plugins, notify_trace_created, notify_trace_compl
 from prompt_routes import router as prompt_router
 from eval_routes import router as eval_router
 from replay_routes import router as replay_router
+from export_routes import router as export_router
 
 
 @asynccontextmanager
@@ -50,6 +51,7 @@ app.include_router(autopsy_router)
 app.include_router(prompt_router)
 app.include_router(eval_router)
 app.include_router(replay_router)
+app.include_router(export_router)
 
 _cors_origins_env = os.environ.get(
     "AGENTLENS_CORS_ORIGINS",
