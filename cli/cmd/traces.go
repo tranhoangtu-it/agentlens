@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -122,7 +123,10 @@ func runTracesList(cmd *cobra.Command, args []string) error {
 
 // ---- traces show ------------------------------------------------------------
 
-var showJSON bool
+var (
+	showJSON     bool
+	showSpanType string
+)
 
 var tracesShowCmd = &cobra.Command{
 	Use:   "show <trace-id>",
@@ -133,10 +137,14 @@ var tracesShowCmd = &cobra.Command{
 
 func init() {
 	tracesShowCmd.Flags().BoolVar(&showJSON, "json", false, "Output raw JSON")
+	tracesShowCmd.Flags().StringVar(&showSpanType, "type", "", "Filter spans by span type (e.g. llm_call, tool_call)")
 }
 
 func runTracesShow(cmd *cobra.Command, args []string) error {
-	traceID := args[0]
+	return writeTraceShow(os.Stdout, args[0], showSpanType, showJSON)
+}
+
+func writeTraceShow(w io.Writer, traceID, spanTypeFilter string, asJSON bool) error {
 	if traceID == "" {
 		return fmt.Errorf("trace-id must not be empty")
 	}
@@ -157,27 +165,44 @@ func runTracesShow(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("reading response: %w", err)
 	}
 
-	if showJSON {
+	out := &output.Writer{Out: w, Err: os.Stderr}
+	if asJSON {
 		var v interface{}
 		if err := json.Unmarshal(body, &v); err != nil {
-			fmt.Fprintln(os.Stdout, string(body))
+			fmt.Fprintln(w, string(body))
 			return nil
 		}
-		return output.Default.PrintJSON(v)
+		return out.PrintJSON(v)
 	}
 
 	var trace map[string]interface{}
 	if err := json.Unmarshal(body, &trace); err != nil {
-		fmt.Fprintln(os.Stdout, string(body))
+		fmt.Fprintln(w, string(body))
 		return nil
 	}
 
+	tid := strVal(trace, "trace_id")
+	if tid == "" {
+		tid = strVal(trace, "id")
+	}
+	started := strVal(trace, "started_at")
+	if started == "" {
+		started = strVal(trace, "created_at")
+	}
+
 	// Print trace summary.
-	fmt.Fprintf(os.Stdout, "Trace ID  : %s\n", strVal(trace, "trace_id"))
-	fmt.Fprintf(os.Stdout, "Agent     : %s\n", strVal(trace, "agent_name"))
-	fmt.Fprintf(os.Stdout, "Status    : %s\n", strVal(trace, "status"))
-	fmt.Fprintf(os.Stdout, "Started   : %s\n", formatTime(strVal(trace, "started_at")))
-	fmt.Fprintf(os.Stdout, "Duration  : %sms\n\n", strVal(trace, "duration_ms"))
+	fmt.Fprintf(w, "Trace ID  : %s\n", tid)
+	fmt.Fprintf(w, "Agent     : %s\n", strVal(trace, "agent_name"))
+	fmt.Fprintf(w, "Status    : %s\n", strVal(trace, "status"))
+	fmt.Fprintf(w, "Started   : %s\n", formatTime(started))
+	fmt.Fprintf(w, "Duration  : %sms\n", strVal(trace, "duration_ms"))
+	if cost := strVal(trace, "total_cost_usd"); cost != "" {
+		fmt.Fprintf(w, "Cost      : $%s\n", cost)
+	}
+	if tokens := strVal(trace, "total_tokens"); tokens != "" {
+		fmt.Fprintf(w, "Tokens    : %s\n", tokens)
+	}
+	fmt.Fprintln(w)
 
 	// Print spans table if present.
 	spansRaw, ok := trace["spans"]
@@ -186,22 +211,33 @@ func runTracesShow(cmd *cobra.Command, args []string) error {
 	}
 	spans, ok := spansRaw.([]interface{})
 	if !ok || len(spans) == 0 {
-		fmt.Fprintln(os.Stdout, "No spans recorded.")
+		fmt.Fprintln(w, "No spans recorded.")
 		return nil
 	}
 
-	headers := []string{"SPAN ID", "NAME", "STATUS", "DURATION"}
+	filterLower := strings.ToLower(strings.TrimSpace(spanTypeFilter))
+	headers := []string{"SPAN ID", "NAME", "TYPE", "STATUS", "DURATION", "COST"}
 	rows := make([][]string, 0, len(spans))
 	for _, s := range spans {
 		span, _ := s.(map[string]interface{})
+		sType := strVal(span, "type")
+		if filterLower != "" && strings.ToLower(sType) != filterLower {
+			continue
+		}
 		rows = append(rows, []string{
-			strVal(span, "span_id"),
+			spanIDVal(span),
 			output.Truncate(strVal(span, "name"), 32),
+			sType,
 			strVal(span, "status"),
-			strVal(span, "duration_ms") + "ms",
+			spanDurationVal(span),
+			spanCostVal(span),
 		})
 	}
-	output.Default.PrintTable(headers, rows)
+	if len(rows) == 0 {
+		fmt.Fprintf(w, "No spans matching type %q.\n", spanTypeFilter)
+		return nil
+	}
+	out.PrintTable(headers, rows)
 	return nil
 }
 
@@ -265,8 +301,26 @@ func init() {
 }
 
 func runTracesDiff(cmd *cobra.Command, args []string) error {
-	id1, id2 := args[0], args[1]
+	return writeTracesDiff(os.Stdout, args[0], args[1], diffJSON)
+}
 
+type comparePayload struct {
+	Left  map[string]interface{} `json:"left"`
+	Right map[string]interface{} `json:"right"`
+	Diff  *struct {
+		Matched []struct {
+			LeftSpanID      string   `json:"left_span_id"`
+			RightSpanID     string   `json:"right_span_id"`
+			Status          string   `json:"status"`
+			DurationDeltaMs *float64 `json:"duration_delta_ms"`
+			CostDeltaUSD    *float64 `json:"cost_delta_usd"`
+		} `json:"matched"`
+		LeftOnly  []string `json:"left_only"`
+		RightOnly []string `json:"right_only"`
+	} `json:"diff"`
+}
+
+func writeTracesDiff(w io.Writer, id1, id2 string, asJSON bool) error {
 	client, err := newClient()
 	if err != nil {
 		return err
@@ -287,23 +341,63 @@ func runTracesDiff(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("reading response: %w", err)
 	}
 
-	if diffJSON {
+	out := &output.Writer{Out: w, Err: os.Stderr}
+	if asJSON {
 		var v interface{}
 		if err := json.Unmarshal(body, &v); err != nil {
-			fmt.Fprintln(os.Stdout, string(body))
+			fmt.Fprintln(w, string(body))
 			return nil
 		}
-		return output.Default.PrintJSON(v)
+		return out.PrintJSON(v)
 	}
 
-	// Pretty-print the diff result as indented JSON by default
-	// (diff format is server-defined; we render it readable).
-	var v interface{}
-	if err := json.Unmarshal(body, &v); err != nil {
-		fmt.Fprintln(os.Stdout, string(body))
-		return nil
+	var cmp comparePayload
+	if err := json.Unmarshal(body, &cmp); err != nil || cmp.Diff == nil {
+		var v interface{}
+		if jErr := json.Unmarshal(body, &v); jErr != nil {
+			fmt.Fprintln(w, string(body))
+			return nil
+		}
+		return out.PrintJSON(v)
 	}
-	return output.Default.PrintJSON(v)
+
+	identical, changed := 0, 0
+	for _, m := range cmp.Diff.Matched {
+		if m.Status == "identical" {
+			identical++
+		} else {
+			changed++
+		}
+	}
+
+	fmt.Fprintf(w, "Left Trace  : %s\n", id1)
+	fmt.Fprintf(w, "Right Trace : %s\n", id2)
+	fmt.Fprintf(w, "Matched     : %d (%d identical, %d changed)\n", len(cmp.Diff.Matched), identical, changed)
+	fmt.Fprintf(w, "Left Only   : %d\n", len(cmp.Diff.LeftOnly))
+	fmt.Fprintf(w, "Right Only  : %d\n\n", len(cmp.Diff.RightOnly))
+
+	if len(cmp.Diff.Matched) > 0 {
+		headers := []string{"LEFT SPAN", "RIGHT SPAN", "STATUS", "DURATION DELTA", "COST DELTA"}
+		rows := make([][]string, 0, len(cmp.Diff.Matched))
+		for _, m := range cmp.Diff.Matched {
+			rows = append(rows, []string{
+				m.LeftSpanID,
+				m.RightSpanID,
+				m.Status,
+				formatSignedMs(m.DurationDeltaMs),
+				formatSignedUSD(m.CostDeltaUSD),
+			})
+		}
+		out.PrintTable(headers, rows)
+	}
+
+	if len(cmp.Diff.LeftOnly) > 0 {
+		fmt.Fprintf(w, "\nLeft-only spans  : %s\n", strings.Join(cmp.Diff.LeftOnly, ", "))
+	}
+	if len(cmp.Diff.RightOnly) > 0 {
+		fmt.Fprintf(w, "Right-only spans : %s\n", strings.Join(cmp.Diff.RightOnly, ", "))
+	}
+	return nil
 }
 
 // ---- traces critical-path ---------------------------------------------------
@@ -477,4 +571,52 @@ func formatTime(s string) string {
 		return s // return raw if unparseable
 	}
 	return t.Format("2006-01-02 15:04:05")
+}
+
+func spanIDVal(span map[string]interface{}) string {
+	if v := strVal(span, "span_id"); v != "" {
+		return v
+	}
+	return strVal(span, "id")
+}
+
+func spanDurationVal(span map[string]interface{}) string {
+	if d := strVal(span, "duration_ms"); d != "" {
+		return d + "ms"
+	}
+	start, okS := span["start_ms"].(float64)
+	end, okE := span["end_ms"].(float64)
+	if okS && okE {
+		return fmt.Sprintf("%.0fms", end-start)
+	}
+	return "-"
+}
+
+func spanCostVal(span map[string]interface{}) string {
+	if c, ok := span["cost_usd"].(float64); ok {
+		return fmt.Sprintf("$%.4f", c)
+	}
+	if costMap, ok := span["cost"].(map[string]interface{}); ok {
+		if c, ok := costMap["usd"].(float64); ok {
+			return fmt.Sprintf("$%.4f", c)
+		}
+	}
+	return "-"
+}
+
+func formatSignedMs(v *float64) string {
+	if v == nil {
+		return "-"
+	}
+	return fmt.Sprintf("%+.0fms", *v)
+}
+
+func formatSignedUSD(v *float64) string {
+	if v == nil {
+		return "-"
+	}
+	if *v < 0 {
+		return fmt.Sprintf("-$%.4f", -*v)
+	}
+	return fmt.Sprintf("+$%.4f", *v)
 }

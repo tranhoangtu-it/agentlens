@@ -46,10 +46,11 @@ Flags:
 
 ```bash
 agentlens traces show <trace-id>
+agentlens traces show <trace-id> --type llm_call
 agentlens traces show <trace-id> --json
 ```
 
-Displays trace summary and a table of spans.
+Displays trace summary (including total cost and tokens) and a table of spans (`SPAN ID`, `NAME`, `TYPE`, `STATUS`, `DURATION`, `COST`).
 
 ### Tail live events
 
@@ -67,7 +68,7 @@ agentlens traces diff <id1> <id2>
 agentlens traces diff <id1> <id2> --json
 ```
 
-Calls `GET /api/traces/compare?left=<id1>&right=<id2>` and prints the result.
+Calls `GET /api/traces/compare?left=<id1>&right=<id2>` and renders a matched/changed span diff table with duration and cost deltas (or raw JSON with `--json`).
 
 ### Critical-path & OTLP trace export
 

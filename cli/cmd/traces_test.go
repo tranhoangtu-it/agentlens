@@ -110,3 +110,128 @@ func TestTracesExportOTLP(t *testing.T) {
 		t.Fatalf("invalid OTLP file JSON: %v", err)
 	}
 }
+
+func TestTracesShowFilterAndColumns(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/traces/tr-show" {
+			t.Fatalf("unexpected path %q", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"trace_id": "tr-show",
+			"agent_name": "planner",
+			"status": "completed",
+			"started_at": "2026-11-29T04:00:00Z",
+			"duration_ms": 950,
+			"total_cost_usd": 0.0042,
+			"total_tokens": 310,
+			"spans": [
+				{
+					"span_id": "sp-1",
+					"name": "gpt-call",
+					"type": "llm_call",
+					"status": "ok",
+					"start_ms": 100,
+					"end_ms": 800,
+					"cost_usd": 0.0042
+				},
+				{
+					"span_id": "sp-2",
+					"name": "web-search",
+					"type": "tool_call",
+					"status": "ok",
+					"duration_ms": 150
+				}
+			]
+		}`))
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	var allBuf bytes.Buffer
+	if err := writeTraceShow(&allBuf, "tr-show", "", false); err != nil {
+		t.Fatal(err)
+	}
+	allOut := allBuf.String()
+	for _, want := range []string{"Cost      : $0.0042", "Tokens    : 310", "TYPE", "COST", "llm_call", "tool_call", "700ms", "$0.0042"} {
+		if !strings.Contains(allOut, want) {
+			t.Fatalf("missing %q in traces show output:\n%s", want, allOut)
+		}
+	}
+
+	var filteredBuf bytes.Buffer
+	if err := writeTraceShow(&filteredBuf, "tr-show", "llm_call", false); err != nil {
+		t.Fatal(err)
+	}
+	filteredOut := filteredBuf.String()
+	if !strings.Contains(filteredOut, "gpt-call") || strings.Contains(filteredOut, "web-search") {
+		t.Fatalf("unexpected --type=llm_call filtered output:\n%s", filteredOut)
+	}
+}
+
+func TestTracesDiffFormattedAndJSON(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/traces/compare" {
+			t.Fatalf("unexpected path %q", r.URL.Path)
+		}
+		if r.URL.Query().Get("left") != "tr-left" || r.URL.Query().Get("right") != "tr-right" {
+			t.Fatalf("unexpected query params: %s", r.URL.RawQuery)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"left": {"id": "tr-left"},
+			"right": {"id": "tr-right"},
+			"diff": {
+				"matched": [
+					{
+						"left_span_id": "sp-l1",
+						"right_span_id": "sp-r1",
+						"status": "identical",
+						"duration_delta_ms": 0,
+						"cost_delta_usd": 0
+					},
+					{
+						"left_span_id": "sp-l2",
+						"right_span_id": "sp-r2",
+						"status": "changed",
+						"duration_delta_ms": 120,
+						"cost_delta_usd": -0.0015
+					}
+				],
+				"left_only": ["sp-l3"],
+				"right_only": ["sp-r3", "sp-r4"]
+			}
+		}`))
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	var tableBuf bytes.Buffer
+	if err := writeTracesDiff(&tableBuf, "tr-left", "tr-right", false); err != nil {
+		t.Fatal(err)
+	}
+	out := tableBuf.String()
+	for _, want := range []string{
+		"Matched     : 2 (1 identical, 1 changed)",
+		"Left Only   : 1",
+		"Right Only  : 2",
+		"DURATION DELTA",
+		"+120ms",
+		"-$0.0015",
+		"Left-only spans  : sp-l3",
+		"Right-only spans : sp-r3, sp-r4",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in traces diff output:\n%s", want, out)
+		}
+	}
+
+	var jsonBuf bytes.Buffer
+	if err := writeTracesDiff(&jsonBuf, "tr-left", "tr-right", true); err != nil {
+		t.Fatal(err)
+	}
+	var parsed map[string]interface{}
+	if err := json.Unmarshal(jsonBuf.Bytes(), &parsed); err != nil {
+		t.Fatalf("invalid json output: %v\n%s", err, jsonBuf.String())
+	}
+}
