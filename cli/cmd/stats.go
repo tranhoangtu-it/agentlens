@@ -1,0 +1,259 @@
+// stats.go — agentlens stats: trace summary metrics, latency percentiles, and per-agent breakdown
+package cmd
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net/url"
+	"os"
+	"sort"
+	"strconv"
+
+	"github.com/spf13/cobra"
+	"github.com/tranhoangtu-it/agentlens/cli/internal/output"
+)
+
+type traceRecord struct {
+	ID           string   `json:"id"`
+	TraceID      string   `json:"trace_id"`
+	AgentName    string   `json:"agent_name"`
+	Status       string   `json:"status"`
+	DurationMs   *float64 `json:"duration_ms"`
+	TotalCostUSD float64  `json:"total_cost_usd"`
+	SpanCount    int      `json:"span_count"`
+}
+
+// AgentStats holds rolled-up metrics for one agent.
+type AgentStats struct {
+	AgentName     string  `json:"agent_name"`
+	Traces        int     `json:"traces"`
+	Errors        int     `json:"errors"`
+	TotalCostUSD  float64 `json:"total_cost_usd"`
+	AvgDurationMs float64 `json:"avg_duration_ms"`
+}
+
+// TraceStatsReport summarizes fetched traces across statuses, cost, latency, and agents.
+type TraceStatsReport struct {
+	TotalMatching int          `json:"total_matching"`
+	TotalFetched  int          `json:"total_fetched"`
+	Completed     int          `json:"completed"`
+	Error         int          `json:"error"`
+	Running       int          `json:"running"`
+	ErrorRatePct  float64      `json:"error_rate_pct"`
+	TotalCostUSD  float64      `json:"total_cost_usd"`
+	AvgCostUSD    float64      `json:"avg_cost_usd"`
+	P50DurationMs float64      `json:"p50_duration_ms"`
+	P95DurationMs float64      `json:"p95_duration_ms"`
+	Agents        []AgentStats `json:"agents"`
+}
+
+var (
+	statsAgent  string
+	statsStatus string
+	statsLimit  int
+	statsJSON   bool
+)
+
+var statsCmd = &cobra.Command{
+	Use:   "stats",
+	Short: "Summarize trace counts, error rate, cost, and P50/P95 latency",
+	Args:  cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return writeTraceStats(os.Stdout, statsAgent, statsStatus, statsLimit, statsJSON)
+	},
+}
+
+func init() {
+	statsCmd.Flags().StringVar(&statsAgent, "agent", "", "Filter by agent name")
+	statsCmd.Flags().StringVar(&statsStatus, "status", "", "Filter by trace status (completed, running, error)")
+	statsCmd.Flags().IntVar(&statsLimit, "limit", 200, "Maximum traces to sample (1..200)")
+	statsCmd.Flags().BoolVar(&statsJSON, "json", false, "Output JSON report")
+}
+
+func writeTraceStats(w io.Writer, agent, status string, limit int, asJSON bool) error {
+	if limit < 1 || limit > 200 {
+		return fmt.Errorf("--limit must be between 1 and 200")
+	}
+	client, err := newClient()
+	if err != nil {
+		return err
+	}
+
+	params := url.Values{}
+	params.Set("limit", strconv.Itoa(limit))
+	if agent != "" {
+		params.Set("agent_name", agent)
+	}
+	if status != "" {
+		params.Set("status", status)
+	}
+
+	resp, err := client.Get("/api/traces", params)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("reading response: %w", err)
+	}
+
+	records, total, err := decodeTraceList(body)
+	if err != nil {
+		return err
+	}
+	report := computeTraceStats(records, total)
+
+	out := &output.Writer{Out: w, Err: os.Stderr}
+	if asJSON {
+		return out.PrintJSON(report)
+	}
+
+	fmt.Fprintf(w, "Traces   : %d fetched (total matching: %d)\n", report.TotalFetched, report.TotalMatching)
+	fmt.Fprintf(w, "Status   : %d completed, %d error (%.1f%%), %d running\n",
+		report.Completed, report.Error, report.ErrorRatePct, report.Running)
+	fmt.Fprintf(w, "Cost     : $%.6f total ($%.6f avg/trace)\n", report.TotalCostUSD, report.AvgCostUSD)
+	fmt.Fprintf(w, "Latency  : P50=%.0fms  P95=%.0fms\n\n", report.P50DurationMs, report.P95DurationMs)
+
+	if len(report.Agents) == 0 {
+		fmt.Fprintln(w, "No agent traces found.")
+		return nil
+	}
+
+	headers := []string{"AGENT", "TRACES", "ERRORS", "TOTAL COST", "AVG DURATION"}
+	rows := make([][]string, 0, len(report.Agents))
+	for _, a := range report.Agents {
+		rows = append(rows, []string{
+			output.Truncate(a.AgentName, 28),
+			strconv.Itoa(a.Traces),
+			strconv.Itoa(a.Errors),
+			fmt.Sprintf("$%.6f", a.TotalCostUSD),
+			fmt.Sprintf("%.0fms", a.AvgDurationMs),
+		})
+	}
+	out.PrintTable(headers, rows)
+	return nil
+}
+
+func decodeTraceList(body []byte) ([]traceRecord, int, error) {
+	var wrapped struct {
+		Traces []traceRecord `json:"traces"`
+		Data   []traceRecord `json:"data"`
+		Total  int           `json:"total"`
+	}
+	if err := json.Unmarshal(body, &wrapped); err == nil {
+		records := wrapped.Traces
+		if len(records) == 0 && len(wrapped.Data) > 0 {
+			records = wrapped.Data
+		}
+		total := wrapped.Total
+		if total == 0 {
+			total = len(records)
+		}
+		return records, total, nil
+	}
+	var direct []traceRecord
+	if err := json.Unmarshal(body, &direct); err != nil {
+		return nil, 0, fmt.Errorf("decoding trace list: %w", err)
+	}
+	return direct, len(direct), nil
+}
+
+func computeTraceStats(records []traceRecord, totalMatching int) TraceStatsReport {
+	report := TraceStatsReport{
+		TotalMatching: totalMatching,
+		TotalFetched:  len(records),
+	}
+	type agg struct {
+		traces   int
+		errors   int
+		cost     float64
+		durSum   float64
+		durCount int
+	}
+	byAgent := map[string]*agg{}
+	var durations []float64
+
+	for _, r := range records {
+		switch r.Status {
+		case "completed", "success":
+			report.Completed++
+		case "error", "failed":
+			report.Error++
+		default:
+			report.Running++
+		}
+		report.TotalCostUSD += r.TotalCostUSD
+		if r.DurationMs != nil && *r.DurationMs >= 0 {
+			durations = append(durations, *r.DurationMs)
+		}
+
+		name := r.AgentName
+		if name == "" {
+			name = "(unknown)"
+		}
+		entry := byAgent[name]
+		if entry == nil {
+			entry = &agg{}
+			byAgent[name] = entry
+		}
+		entry.traces++
+		if r.Status == "error" || r.Status == "failed" {
+			entry.errors++
+		}
+		entry.cost += r.TotalCostUSD
+		if r.DurationMs != nil && *r.DurationMs >= 0 {
+			entry.durSum += *r.DurationMs
+			entry.durCount++
+		}
+	}
+
+	if report.TotalFetched > 0 {
+		report.ErrorRatePct = (float64(report.Error) / float64(report.TotalFetched)) * 100
+		report.AvgCostUSD = report.TotalCostUSD / float64(report.TotalFetched)
+	}
+	report.P50DurationMs = percentileNearestRank(durations, 0.50)
+	report.P95DurationMs = percentileNearestRank(durations, 0.95)
+
+	agents := make([]AgentStats, 0, len(byAgent))
+	for name, a := range byAgent {
+		avgDur := 0.0
+		if a.durCount > 0 {
+			avgDur = a.durSum / float64(a.durCount)
+		}
+		agents = append(agents, AgentStats{
+			AgentName:     name,
+			Traces:        a.traces,
+			Errors:        a.errors,
+			TotalCostUSD:  a.cost,
+			AvgDurationMs: avgDur,
+		})
+	}
+	sort.Slice(agents, func(i, j int) bool {
+		if agents[i].Traces != agents[j].Traces {
+			return agents[i].Traces > agents[j].Traces
+		}
+		return agents[i].AgentName < agents[j].AgentName
+	})
+	report.Agents = agents
+	return report
+}
+
+func percentileNearestRank(values []float64, p float64) float64 {
+	if len(values) == 0 {
+		return 0
+	}
+	sorted := append([]float64(nil), values...)
+	sort.Float64s(sorted)
+	idx := int(math.Ceil(p*float64(len(sorted)))) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(sorted) {
+		idx = len(sorted) - 1
+	}
+	return sorted[idx]
+}

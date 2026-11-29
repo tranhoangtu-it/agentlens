@@ -113,15 +113,26 @@ agentlens settings show [--json]
 agentlens settings set --provider anthropic --model claude-sonnet-4-5 [--api-key sk-ant-...] [--json]
 ```
 
+### Summary metrics & latency percentiles (`stats`)
+
+```bash
+agentlens stats [--agent=my-agent] [--status=completed] [--limit=200] [--json]
+```
+
+Aggregates trace counts, error rate, total/average cost, `P50`/`P95` duration, and a per-agent breakdown.
+
 ### Push a trace
 
 ```bash
 cat trace.json | agentlens push
 echo '{"trace_id":"t1","agent_name":"my-agent","spans":[]}' | agentlens push
+agentlens push --file trace.json
+agentlens push --file batch.jsonl
+agentlens push --file otlp-spans.json --otlp
 agentlens push --json   # show server response as JSON
 ```
 
-Reads a JSON trace document from stdin and `POST`s it to `/api/traces`.
+Reads a JSON trace document, multi-line `.jsonl` batch, or OTLP HTTP JSON payload (`--otlp`) from `--file` or stdin and `POST`s it to `/api/traces` or `/api/otel/v1/traces`.
 
 ## Output
 

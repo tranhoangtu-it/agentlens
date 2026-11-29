@@ -1,0 +1,100 @@
+package cmd
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestStatsAndPushFileOTLPCommands(t *testing.T) {
+	var seenPaths []string
+	var otlpHits int
+	var traceHits int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPaths = append(seenPaths, r.Method+" "+r.URL.String())
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/traces"):
+			_, _ = w.Write([]byte(`{
+				"total": 4,
+				"traces": [
+					{"id":"t1","agent_name":"planner","status":"completed","duration_ms":100,"total_cost_usd":0.10},
+					{"id":"t2","agent_name":"planner","status":"error","duration_ms":200,"total_cost_usd":0.20},
+					{"id":"t3","agent_name":"coder","status":"completed","duration_ms":400,"total_cost_usd":0.30},
+					{"id":"t4","agent_name":"coder","status":"completed","duration_ms":1000,"total_cost_usd":0.40}
+				]
+			}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/traces":
+			traceHits++
+			_, _ = io.ReadAll(r.Body)
+			_, _ = w.Write([]byte(`{"trace_id":"t-jsonl","status":"completed"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/otel/v1/traces":
+			otlpHits++
+			_, _ = io.ReadAll(r.Body)
+			_, _ = w.Write([]byte(`{"status":"ok","traces_received":2}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	setupTestConfig(t, srv.URL)
+
+	var statsJSONBuf bytes.Buffer
+	if err := writeTraceStats(&statsJSONBuf, "", "", 50, true); err != nil {
+		t.Fatalf("writeTraceStats JSON failed: %v", err)
+	}
+	var report TraceStatsReport
+	if err := json.Unmarshal(statsJSONBuf.Bytes(), &report); err != nil {
+		t.Fatalf("invalid stats JSON: %v", err)
+	}
+	if report.TotalFetched != 4 || report.Completed != 3 || report.Error != 1 || report.ErrorRatePct != 25 {
+		t.Fatalf("unexpected stats counts: %+v", report)
+	}
+	if report.P50DurationMs != 200 || report.P95DurationMs != 1000 || len(report.Agents) != 2 {
+		t.Fatalf("unexpected latency/agent rollups: %+v", report)
+	}
+
+	var statsHumanBuf bytes.Buffer
+	if err := writeTraceStats(&statsHumanBuf, "", "", 50, false); err != nil {
+		t.Fatalf("writeTraceStats human failed: %v", err)
+	}
+	if !strings.Contains(statsHumanBuf.String(), "P95=1000ms") || !strings.Contains(statsHumanBuf.String(), "planner") {
+		t.Fatalf("unexpected human stats output:\n%s", statsHumanBuf.String())
+	}
+
+	tmpDir := t.TempDir()
+	jsonlFile := filepath.Join(tmpDir, "batch.jsonl")
+	if err := os.WriteFile(jsonlFile, []byte("{\"trace_id\":\"a\"}\n\n{\"trace_id\":\"b\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var pushBatchOut bytes.Buffer
+	if err := runPushWithStreams(&pushBatchOut, strings.NewReader(""), true, jsonlFile, false, false); err != nil {
+		t.Fatalf("push --file batch.jsonl failed: %v", err)
+	}
+	if traceHits != 2 || !strings.Contains(pushBatchOut.String(), "Pushed 2 traces") {
+		t.Fatalf("unexpected batch push result: hits=%d out=%q", traceHits, pushBatchOut.String())
+	}
+
+	otlpFile := filepath.Join(tmpDir, "otlp.json")
+	if err := os.WriteFile(otlpFile, []byte(`{"resourceSpans":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var pushOTLPOut bytes.Buffer
+	if err := runPushWithStreams(&pushOTLPOut, strings.NewReader(""), true, otlpFile, true, false); err != nil {
+		t.Fatalf("push --file --otlp failed: %v", err)
+	}
+	if otlpHits != 1 || !strings.Contains(pushOTLPOut.String(), "traces_received=2") {
+		t.Fatalf("unexpected OTLP push result: hits=%d out=%q", otlpHits, pushOTLPOut.String())
+	}
+	if len(seenPaths) != 5 {
+		t.Fatalf("expected 5 HTTP calls, got %d (%v)", len(seenPaths), seenPaths)
+	}
+}
