@@ -389,3 +389,71 @@ func TestTraceShowSpanFiltersAndDiffOptions(t *testing.T) {
 		t.Fatalf("unexpected filtered diff JSON: %+v", diffDoc.Diff)
 	}
 }
+
+func TestTracesListOnlyErrorsAndDurationFilters(t *testing.T) {
+	negDur := -5.0
+	hiDur := 500.0
+	loDur := 100.0
+	if err := writeTracesList(&bytes.Buffer{}, tracesListOptions{OnlyErrors: true, Status: "completed"}); err == nil {
+		t.Fatal("expected error combining --only-errors with --status completed")
+	}
+	if err := writeTracesList(&bytes.Buffer{}, tracesListOptions{MinDuration: &negDur}); err == nil {
+		t.Fatal("expected error for negative --min-duration")
+	}
+	if err := writeTracesList(&bytes.Buffer{}, tracesListOptions{MaxDuration: &negDur}); err == nil {
+		t.Fatal("expected error for negative --max-duration")
+	}
+	if err := writeTracesList(&bytes.Buffer{}, tracesListOptions{MinDuration: &hiDur, MaxDuration: &loDur}); err == nil {
+		t.Fatal("expected error when --min-duration > --max-duration")
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("status") != "error" || q.Get("min_duration") != "150" || q.Get("max_duration") != "600" {
+			t.Fatalf("unexpected query params: %s", r.URL.RawQuery)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"traces": [
+				{"trace_id": "tr-fast", "agent_name": "a1", "status": "error", "duration_ms": 80},
+				{"trace_id": "tr-mid", "agent_name": "a2", "status": "error", "duration_ms": 320},
+				{"trace_id": "tr-slow", "agent_name": "a3", "status": "error", "duration_ms": 950}
+			]
+		}`))
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	minD, maxD := 150.0, 600.0
+	var tableBuf bytes.Buffer
+	if err := writeTracesList(&tableBuf, tracesListOptions{
+		OnlyErrors:  true,
+		MinDuration: &minD,
+		MaxDuration: &maxD,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(tableBuf.String(), "tr-mid") || strings.Contains(tableBuf.String(), "tr-fast") || strings.Contains(tableBuf.String(), "tr-slow") {
+		t.Fatalf("unexpected filtered traces table:\n%s", tableBuf.String())
+	}
+
+	var jsonBuf bytes.Buffer
+	if err := writeTracesList(&jsonBuf, tracesListOptions{
+		Status:      "error",
+		OnlyErrors:  true,
+		MinDuration: &minD,
+		MaxDuration: &maxD,
+		AsJSON:      true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		Traces []map[string]interface{} `json:"traces"`
+	}
+	if err := json.Unmarshal(jsonBuf.Bytes(), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed.Traces) != 1 || parsed.Traces[0]["trace_id"] != "tr-mid" {
+		t.Fatalf("unexpected filtered traces JSON: %+v", parsed.Traces)
+	}
+}

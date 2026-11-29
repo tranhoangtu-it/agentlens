@@ -36,33 +36,39 @@ func init() {
 // ---- traces list ------------------------------------------------------------
 
 type tracesListOptions struct {
-	Status   string
-	Agent    string
-	Query    string
-	FromDate string
-	ToDate   string
-	MinCost  *float64
-	MaxCost  *float64
-	Sort     string
-	Order    string
-	Limit    int
-	Offset   int
-	AsJSON   bool
+	Status      string
+	Agent       string
+	Query       string
+	FromDate    string
+	ToDate      string
+	MinCost     *float64
+	MaxCost     *float64
+	MinDuration *float64
+	MaxDuration *float64
+	Sort        string
+	Order       string
+	Limit       int
+	Offset      int
+	OnlyErrors  bool
+	AsJSON      bool
 }
 
 var (
-	listStatus   string
-	listAgent    string
-	listQuery    string
-	listFromDate string
-	listToDate   string
-	listMinCost  float64
-	listMaxCost  float64
-	listSort     string
-	listOrder    string
-	listLimit    int
-	listOffset   int
-	listJSON     bool
+	listStatus      string
+	listAgent       string
+	listQuery       string
+	listFromDate    string
+	listToDate      string
+	listMinCost     float64
+	listMaxCost     float64
+	listMinDuration float64
+	listMaxDuration float64
+	listSort        string
+	listOrder       string
+	listLimit       int
+	listOffset      int
+	listOnlyErrors  bool
+	listJSON        bool
 )
 
 var tracesListCmd = &cobra.Command{
@@ -80,6 +86,9 @@ func init() {
 	tracesListCmd.Flags().StringVar(&listToDate, "to", "", "ISO date upper bound on created_at")
 	tracesListCmd.Flags().Float64Var(&listMinCost, "min-cost", 0, "Minimum trace total_cost_usd")
 	tracesListCmd.Flags().Float64Var(&listMaxCost, "max-cost", 0, "Maximum trace total_cost_usd")
+	tracesListCmd.Flags().Float64Var(&listMinDuration, "min-duration", 0, "Minimum trace duration_ms")
+	tracesListCmd.Flags().Float64Var(&listMaxDuration, "max-duration", 0, "Maximum trace duration_ms")
+	tracesListCmd.Flags().BoolVar(&listOnlyErrors, "only-errors", false, "Only show traces with status=error")
 	tracesListCmd.Flags().StringVar(&listSort, "sort", "", "Sort field (created_at, duration_ms, total_cost_usd)")
 	tracesListCmd.Flags().StringVar(&listOrder, "order", "", "Sort order (asc, desc)")
 	tracesListCmd.Flags().IntVar(&listLimit, "limit", 20, "Maximum number of traces to return")
@@ -97,23 +106,38 @@ func runTracesList(cmd *cobra.Command, args []string) error {
 		v := listMaxCost
 		maxCostPtr = &v
 	}
+	var minDurPtr, maxDurPtr *float64
+	if cmd != nil && cmd.Flags().Changed("min-duration") {
+		v := listMinDuration
+		minDurPtr = &v
+	}
+	if cmd != nil && cmd.Flags().Changed("max-duration") {
+		v := listMaxDuration
+		maxDurPtr = &v
+	}
 	return writeTracesList(os.Stdout, tracesListOptions{
-		Status:   listStatus,
-		Agent:    listAgent,
-		Query:    listQuery,
-		FromDate: listFromDate,
-		ToDate:   listToDate,
-		MinCost:  minCostPtr,
-		MaxCost:  maxCostPtr,
-		Sort:     listSort,
-		Order:    listOrder,
-		Limit:    listLimit,
-		Offset:   listOffset,
-		AsJSON:   listJSON,
+		Status:      listStatus,
+		Agent:       listAgent,
+		Query:       listQuery,
+		FromDate:    listFromDate,
+		ToDate:      listToDate,
+		MinCost:     minCostPtr,
+		MaxCost:     maxCostPtr,
+		MinDuration: minDurPtr,
+		MaxDuration: maxDurPtr,
+		Sort:        listSort,
+		Order:       listOrder,
+		Limit:       listLimit,
+		Offset:      listOffset,
+		OnlyErrors:  listOnlyErrors,
+		AsJSON:      listJSON,
 	})
 }
 
 func writeTracesList(w io.Writer, opts tracesListOptions) error {
+	if opts.OnlyErrors && strings.TrimSpace(opts.Status) != "" && !strings.EqualFold(strings.TrimSpace(opts.Status), "error") {
+		return fmt.Errorf("--only-errors cannot be combined with --status %q", opts.Status)
+	}
 	if opts.MinCost != nil && *opts.MinCost < 0 {
 		return fmt.Errorf("--min-cost must be non-negative")
 	}
@@ -122,6 +146,15 @@ func writeTracesList(w io.Writer, opts tracesListOptions) error {
 	}
 	if opts.MinCost != nil && opts.MaxCost != nil && *opts.MinCost > *opts.MaxCost {
 		return fmt.Errorf("--min-cost (%.6f) cannot exceed --max-cost (%.6f)", *opts.MinCost, *opts.MaxCost)
+	}
+	if opts.MinDuration != nil && *opts.MinDuration < 0 {
+		return fmt.Errorf("--min-duration must be non-negative")
+	}
+	if opts.MaxDuration != nil && *opts.MaxDuration < 0 {
+		return fmt.Errorf("--max-duration must be non-negative")
+	}
+	if opts.MinDuration != nil && opts.MaxDuration != nil && *opts.MinDuration > *opts.MaxDuration {
+		return fmt.Errorf("--min-duration (%.2f) cannot exceed --max-duration (%.2f)", *opts.MinDuration, *opts.MaxDuration)
 	}
 	if opts.Offset < 0 {
 		return fmt.Errorf("--offset must be non-negative")
@@ -135,6 +168,8 @@ func writeTracesList(w io.Writer, opts tracesListOptions) error {
 	params := url.Values{}
 	if opts.Status != "" {
 		params.Set("status", opts.Status)
+	} else if opts.OnlyErrors {
+		params.Set("status", "error")
 	}
 	if opts.Agent != "" {
 		params.Set("agent_name", opts.Agent)
@@ -153,6 +188,12 @@ func writeTracesList(w io.Writer, opts tracesListOptions) error {
 	}
 	if opts.MaxCost != nil {
 		params.Set("max_cost", strconv.FormatFloat(*opts.MaxCost, 'f', -1, 64))
+	}
+	if opts.MinDuration != nil {
+		params.Set("min_duration", strconv.FormatFloat(*opts.MinDuration, 'f', -1, 64))
+	}
+	if opts.MaxDuration != nil {
+		params.Set("max_duration", strconv.FormatFloat(*opts.MaxDuration, 'f', -1, 64))
 	}
 	if opts.Sort != "" {
 		params.Set("sort", opts.Sort)
@@ -178,12 +219,16 @@ func writeTracesList(w io.Writer, opts tracesListOptions) error {
 		return fmt.Errorf("reading response: %w", err)
 	}
 
+	hasDurationFilter := opts.MinDuration != nil || opts.MaxDuration != nil
 	out := &output.Writer{Out: w, Err: os.Stderr}
 	if opts.AsJSON {
 		var v interface{}
 		if err := json.Unmarshal(body, &v); err != nil {
 			fmt.Fprintln(w, string(body))
 			return nil
+		}
+		if hasDurationFilter {
+			v = filterTracesJSONPayload(v, opts.MinDuration, opts.MaxDuration)
 		}
 		return out.PrintJSON(v)
 	}
@@ -207,6 +252,10 @@ func writeTracesList(w io.Writer, opts tracesListOptions) error {
 			traces = wrapper.Data
 		}
 		totalCount = wrapper.Total
+	}
+
+	if hasDurationFilter {
+		traces = filterTracesByDuration(traces, opts.MinDuration, opts.MaxDuration)
 	}
 
 	if len(traces) == 0 {
@@ -833,6 +882,83 @@ func traceCostVal(trace map[string]interface{}) string {
 		}
 	}
 	return "-"
+}
+
+func filterTracesByDuration(traces []map[string]interface{}, minDur, maxDur *float64) []map[string]interface{} {
+	if minDur == nil && maxDur == nil {
+		return traces
+	}
+	out := make([]map[string]interface{}, 0, len(traces))
+	for _, t := range traces {
+		if matchesDurationBounds(t, minDur, maxDur) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func filterTraceInterfaceSlice(items []interface{}, minDur, maxDur *float64) []interface{} {
+	filtered := make([]interface{}, 0, len(items))
+	for _, item := range items {
+		if m, ok := item.(map[string]interface{}); ok && matchesDurationBounds(m, minDur, maxDur) {
+			filtered = append(filtered, item)
+		}
+	}
+	return filtered
+}
+
+func filterTracesJSONPayload(v interface{}, minDur, maxDur *float64) interface{} {
+	switch payload := v.(type) {
+	case []interface{}:
+		return filterTraceInterfaceSlice(payload, minDur, maxDur)
+	case map[string]interface{}:
+		for _, key := range []string{"traces", "data"} {
+			if raw, ok := payload[key]; ok {
+				if arr, ok := raw.([]interface{}); ok {
+					payload[key] = filterTraceInterfaceSlice(arr, minDur, maxDur)
+				}
+			}
+		}
+		return payload
+	default:
+		return v
+	}
+}
+
+func matchesDurationBounds(trace map[string]interface{}, minDur, maxDur *float64) bool {
+	if minDur == nil && maxDur == nil {
+		return true
+	}
+	dur, ok := traceDurationMs(trace)
+	if !ok {
+		return false
+	}
+	if minDur != nil && dur < *minDur {
+		return false
+	}
+	if maxDur != nil && dur > *maxDur {
+		return false
+	}
+	return true
+}
+
+func traceDurationMs(trace map[string]interface{}) (float64, bool) {
+	if trace == nil {
+		return 0, false
+	}
+	v, ok := trace["duration_ms"]
+	if !ok || v == nil {
+		return 0, false
+	}
+	switch d := v.(type) {
+	case float64:
+		return d, true
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(d), 64)
+		return f, err == nil
+	default:
+		return 0, false
+	}
 }
 
 func formatSignedMs(v *float64) string {
