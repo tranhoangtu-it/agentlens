@@ -311,3 +311,70 @@ func TestEvalScoresFiltersAndFailBelowGate(t *testing.T) {
 		t.Fatalf("expected table rendered before fail-below exit, got:\n%s", gateBuf.String())
 	}
 }
+
+func TestEvalScoresSortAndLimit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"scores":[
+			{"criteria_id":"cr-beta","avg_score":3.2,"run_count":10},
+			{"criteria_id":"cr-gamma","avg_score":4.8,"run_count":2},
+			{"criteria_id":"cr-alpha","avg_score":4.8,"run_count":6}
+		]}`))
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	if err := writeEvalScoresWithOptions(&bytes.Buffer{}, evalScoresOptions{Sort: "invalid"}); err == nil {
+		t.Fatal("expected error for invalid --sort")
+	}
+	if err := writeEvalScoresWithOptions(&bytes.Buffer{}, evalScoresOptions{Limit: -1}); err == nil {
+		t.Fatal("expected error for negative --limit")
+	}
+
+	var scoreBuf bytes.Buffer
+	if err := writeEvalScoresWithOptions(&scoreBuf, evalScoresOptions{
+		Sort:   "score",
+		Limit:  2,
+		AsJSON: true,
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var doc struct {
+		Scores []map[string]interface{} `json:"scores"`
+	}
+	if err := json.Unmarshal(scoreBuf.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Scores) != 2 || doc.Scores[0]["criteria_id"] != "cr-alpha" || doc.Scores[1]["criteria_id"] != "cr-gamma" {
+		t.Fatalf("expected [cr-alpha, cr-gamma] sorted by score desc + id tiebreak, got %+v", doc.Scores)
+	}
+
+	var runsBuf bytes.Buffer
+	if err := writeEvalScoresWithOptions(&runsBuf, evalScoresOptions{
+		Sort:   "runs",
+		Limit:  1,
+		AsJSON: true,
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := json.Unmarshal(runsBuf.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Scores) != 1 || doc.Scores[0]["criteria_id"] != "cr-beta" {
+		t.Fatalf("expected cr-beta first by runs desc, got %+v", doc.Scores)
+	}
+
+	var idBuf bytes.Buffer
+	if err := writeEvalScoresWithOptions(&idBuf, evalScoresOptions{
+		Sort:   "id",
+		AsJSON: true,
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := json.Unmarshal(idBuf.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Scores) != 3 || doc.Scores[0]["criteria_id"] != "cr-alpha" || doc.Scores[1]["criteria_id"] != "cr-beta" || doc.Scores[2]["criteria_id"] != "cr-gamma" {
+		t.Fatalf("expected alphabetical criteria_id order, got %+v", doc.Scores)
+	}
+}

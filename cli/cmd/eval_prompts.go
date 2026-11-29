@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -45,6 +46,8 @@ var (
 	evalScoresCriteria  string
 	evalScoresMinAvg    float64
 	evalScoresMinRuns   int
+	evalScoresSort      string
+	evalScoresLimit     int
 	evalScoresFailBelow float64
 	evalScoresJSON      bool
 
@@ -95,6 +98,8 @@ var evalScoresCmd = &cobra.Command{
 		opts := evalScoresOptions{
 			CriteriaID: evalScoresCriteria,
 			MinRuns:    evalScoresMinRuns,
+			Sort:       evalScoresSort,
+			Limit:      evalScoresLimit,
 			AsJSON:     evalScoresJSON,
 		}
 		if cmd.Flags().Changed("min-avg") {
@@ -182,6 +187,8 @@ func init() {
 	evalScoresCmd.Flags().StringVar(&evalScoresCriteria, "criteria", "", "Filter by criteria ID")
 	evalScoresCmd.Flags().Float64Var(&evalScoresMinAvg, "min-avg", 0, "Only include criteria with avg_score >= value")
 	evalScoresCmd.Flags().IntVar(&evalScoresMinRuns, "min-runs", 0, "Only include criteria with run_count >= N")
+	evalScoresCmd.Flags().StringVar(&evalScoresSort, "sort", "", "Sort results by: score, runs, or id")
+	evalScoresCmd.Flags().IntVar(&evalScoresLimit, "limit", 0, "Maximum criteria rows to display (0 = all)")
 	evalScoresCmd.Flags().Float64Var(&evalScoresFailBelow, "fail-below", 0, "Exit non-zero if any matching avg_score is below threshold")
 	evalScoresCmd.Flags().BoolVar(&evalScoresJSON, "json", false, "Output raw JSON")
 
@@ -415,6 +422,8 @@ type evalScoresOptions struct {
 	CriteriaID string
 	MinAvg     *float64
 	MinRuns    int
+	Sort       string
+	Limit      int
 	FailBelow  *float64
 	AsJSON     bool
 }
@@ -426,9 +435,26 @@ func writeEvalScores(w io.Writer, criteriaID string, asJSON bool) error {
 	})
 }
 
+func normalizeEvalScoresSort(raw string) (string, error) {
+	field := strings.ToLower(strings.TrimSpace(raw))
+	switch field {
+	case "", "score", "runs", "id":
+		return field, nil
+	default:
+		return "", fmt.Errorf("invalid --sort %q (want score, runs, or id)", raw)
+	}
+}
+
 func writeEvalScoresWithOptions(w io.Writer, opts evalScoresOptions) error {
 	if opts.MinRuns < 0 {
 		return fmt.Errorf("--min-runs must be non-negative")
+	}
+	if opts.Limit < 0 {
+		return fmt.Errorf("--limit must be non-negative")
+	}
+	sortField, err := normalizeEvalScoresSort(opts.Sort)
+	if err != nil {
+		return err
 	}
 	params := url.Values{}
 	if opts.CriteriaID != "" {
@@ -470,6 +496,31 @@ func writeEvalScoresWithOptions(w io.Writer, opts evalScoresOptions) error {
 			}
 		}
 		filtered = append(filtered, s)
+	}
+
+	if sortField != "" {
+		sort.SliceStable(filtered, func(i, j int) bool {
+			idI := strings.ToLower(strVal(filtered[i], "criteria_id"))
+			idJ := strings.ToLower(strVal(filtered[j], "criteria_id"))
+			switch sortField {
+			case "score":
+				sI, _ := evalFloatVal(filtered[i], "avg_score")
+				sJ, _ := evalFloatVal(filtered[j], "avg_score")
+				if sI != sJ {
+					return sI > sJ
+				}
+			case "runs":
+				rI, _ := evalFloatVal(filtered[i], "run_count")
+				rJ, _ := evalFloatVal(filtered[j], "run_count")
+				if rI != rJ {
+					return rI > rJ
+				}
+			}
+			return idI < idJ
+		})
+	}
+	if opts.Limit > 0 && len(filtered) > opts.Limit {
+		filtered = filtered[:opts.Limit]
 	}
 
 	out := &output.Writer{Out: w, Err: os.Stderr}
