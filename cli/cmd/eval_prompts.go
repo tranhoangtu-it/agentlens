@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/tranhoangtu-it/agentlens/cli/internal/output"
@@ -22,11 +24,15 @@ var evalCmd = &cobra.Command{
 }
 
 var (
-	evalCriteriaAgent string
-	evalCriteriaJSON  bool
+	evalCriteriaAgent       string
+	evalCriteriaOnlyEnabled bool
+	evalCriteriaJSON        bool
 
 	evalRunsCriteria string
 	evalRunsTrace    string
+	evalRunsModel    string
+	evalRunsMinScore float64
+	evalRunsMaxScore float64
 	evalRunsLimit    int
 	evalRunsJSON     bool
 
@@ -44,7 +50,7 @@ var evalCriteriaCmd = &cobra.Command{
 	Short: "List configured evaluation criteria",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writeEvalCriteria(os.Stdout, evalCriteriaAgent, evalCriteriaJSON)
+		return writeEvalCriteriaWithOptions(os.Stdout, evalCriteriaAgent, evalCriteriaOnlyEnabled, evalCriteriaJSON)
 	},
 }
 
@@ -53,7 +59,22 @@ var evalRunsCmd = &cobra.Command{
 	Short: "List evaluation runs",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writeEvalRuns(os.Stdout, evalRunsCriteria, evalRunsTrace, evalRunsLimit, evalRunsJSON)
+		opts := evalRunsOptions{
+			CriteriaID: evalRunsCriteria,
+			TraceID:    evalRunsTrace,
+			Model:      evalRunsModel,
+			Limit:      evalRunsLimit,
+			AsJSON:     evalRunsJSON,
+		}
+		if cmd.Flags().Changed("min-score") {
+			v := evalRunsMinScore
+			opts.MinScore = &v
+		}
+		if cmd.Flags().Changed("max-score") {
+			v := evalRunsMaxScore
+			opts.MaxScore = &v
+		}
+		return writeEvalRunsWithOptions(os.Stdout, opts)
 	},
 }
 
@@ -83,7 +104,8 @@ var promptsCmd = &cobra.Command{
 }
 
 var (
-	promptsListJSON bool
+	promptsListSearch string
+	promptsListJSON   bool
 
 	promptsShowVersion int
 	promptsShowJSON    bool
@@ -98,7 +120,7 @@ var promptsListCmd = &cobra.Command{
 	Short: "List prompt templates",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writePromptsList(os.Stdout, promptsListJSON)
+		return writePromptsListWithOptions(os.Stdout, promptsListSearch, promptsListJSON)
 	},
 }
 
@@ -122,10 +144,14 @@ var promptsDiffCmd = &cobra.Command{
 
 func init() {
 	evalCriteriaCmd.Flags().StringVar(&evalCriteriaAgent, "agent", "", "Filter by agent name")
+	evalCriteriaCmd.Flags().BoolVar(&evalCriteriaOnlyEnabled, "only-enabled", false, "Show only enabled criteria")
 	evalCriteriaCmd.Flags().BoolVar(&evalCriteriaJSON, "json", false, "Output raw JSON")
 
 	evalRunsCmd.Flags().StringVar(&evalRunsCriteria, "criteria", "", "Filter by criteria ID")
 	evalRunsCmd.Flags().StringVar(&evalRunsTrace, "trace", "", "Filter by trace ID")
+	evalRunsCmd.Flags().StringVar(&evalRunsModel, "model", "", "Filter by LLM judge model")
+	evalRunsCmd.Flags().Float64Var(&evalRunsMinScore, "min-score", 0, "Minimum score (inclusive)")
+	evalRunsCmd.Flags().Float64Var(&evalRunsMaxScore, "max-score", 0, "Maximum score (inclusive)")
 	evalRunsCmd.Flags().IntVar(&evalRunsLimit, "limit", 50, "Maximum number of runs")
 	evalRunsCmd.Flags().BoolVar(&evalRunsJSON, "json", false, "Output raw JSON")
 
@@ -143,6 +169,7 @@ func init() {
 	evalCmd.AddCommand(evalScoresCmd)
 	evalCmd.AddCommand(evalRunCmd)
 
+	promptsListCmd.Flags().StringVarP(&promptsListSearch, "search", "q", "", "Filter prompt templates by ID, name, or description")
 	promptsListCmd.Flags().BoolVar(&promptsListJSON, "json", false, "Output raw JSON")
 
 	promptsShowCmd.Flags().IntVar(&promptsShowVersion, "version", 0, "Show a specific version number")
@@ -159,10 +186,50 @@ func init() {
 	promptsCmd.AddCommand(promptsDiffCmd)
 }
 
+func evalFloatVal(m map[string]interface{}, key string) (float64, bool) {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return 0, false
+	}
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case int:
+		return float64(n), true
+	case string:
+		parsed, err := strconv.ParseFloat(strings.TrimSpace(n), 64)
+		return parsed, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func isCriteriaEnabled(c map[string]interface{}) bool {
+	v, exists := c["enabled"]
+	if !exists || v == nil {
+		return true
+	}
+	switch b := v.(type) {
+	case bool:
+		return b
+	case string:
+		return strings.EqualFold(strings.TrimSpace(b), "true")
+	default:
+		return true
+	}
+}
+
 func writeEvalCriteria(w io.Writer, agent string, asJSON bool) error {
+	return writeEvalCriteriaWithOptions(w, agent, false, asJSON)
+}
+
+func writeEvalCriteriaWithOptions(w io.Writer, agent string, onlyEnabled, asJSON bool) error {
 	params := url.Values{}
 	if agent != "" {
 		params.Set("agent_name", agent)
+	}
+	if onlyEnabled {
+		params.Set("enabled", "true")
 	}
 	body, err := doJSONRequest(http.MethodGet, "/api/eval/criteria", params, nil)
 	if err != nil {
@@ -178,13 +245,20 @@ func writeEvalCriteria(w io.Writer, agent string, asJSON bool) error {
 		fmt.Fprintln(w, string(body))
 		return nil
 	}
-	if len(payload.Criteria) == 0 {
+	criteria := make([]map[string]interface{}, 0, len(payload.Criteria))
+	for _, c := range payload.Criteria {
+		if onlyEnabled && !isCriteriaEnabled(c) {
+			continue
+		}
+		criteria = append(criteria, c)
+	}
+	if len(criteria) == 0 {
 		fmt.Fprintln(w, "No evaluation criteria configured.")
 		return nil
 	}
 	out := &output.Writer{Out: w, Err: os.Stderr}
-	rows := make([][]string, 0, len(payload.Criteria))
-	for _, c := range payload.Criteria {
+	rows := make([][]string, 0, len(criteria))
+	for _, c := range criteria {
 		rows = append(rows, []string{
 			strVal(c, "id"),
 			output.Truncate(strVal(c, "name"), 32),
@@ -197,22 +271,60 @@ func writeEvalCriteria(w io.Writer, agent string, asJSON bool) error {
 	return nil
 }
 
+type evalRunsOptions struct {
+	CriteriaID string
+	TraceID    string
+	Model      string
+	MinScore   *float64
+	MaxScore   *float64
+	Limit      int
+	AsJSON     bool
+}
+
 func writeEvalRuns(w io.Writer, criteriaID, traceID string, limit int, asJSON bool) error {
+	return writeEvalRunsWithOptions(w, evalRunsOptions{
+		CriteriaID: criteriaID,
+		TraceID:    traceID,
+		Limit:      limit,
+		AsJSON:     asJSON,
+	})
+}
+
+func writeEvalRunsWithOptions(w io.Writer, opts evalRunsOptions) error {
+	if opts.MinScore != nil && (math.IsNaN(*opts.MinScore) || math.IsInf(*opts.MinScore, 0)) {
+		return fmt.Errorf("--min-score must be a finite number")
+	}
+	if opts.MaxScore != nil && (math.IsNaN(*opts.MaxScore) || math.IsInf(*opts.MaxScore, 0)) {
+		return fmt.Errorf("--max-score must be a finite number")
+	}
+	if opts.MinScore != nil && opts.MaxScore != nil && *opts.MinScore > *opts.MaxScore {
+		return fmt.Errorf("--min-score (%.2f) must be <= --max-score (%.2f)", *opts.MinScore, *opts.MaxScore)
+	}
+
 	params := url.Values{}
-	if criteriaID != "" {
-		params.Set("criteria_id", criteriaID)
+	if opts.CriteriaID != "" {
+		params.Set("criteria_id", opts.CriteriaID)
 	}
-	if traceID != "" {
-		params.Set("trace_id", traceID)
+	if opts.TraceID != "" {
+		params.Set("trace_id", opts.TraceID)
 	}
-	if limit > 0 {
-		params.Set("limit", strconv.Itoa(limit))
+	if opts.Model != "" {
+		params.Set("model", opts.Model)
+	}
+	if opts.MinScore != nil {
+		params.Set("min_score", strconv.FormatFloat(*opts.MinScore, 'f', -1, 64))
+	}
+	if opts.MaxScore != nil {
+		params.Set("max_score", strconv.FormatFloat(*opts.MaxScore, 'f', -1, 64))
+	}
+	if opts.Limit > 0 {
+		params.Set("limit", strconv.Itoa(opts.Limit))
 	}
 	body, err := doJSONRequest(http.MethodGet, "/api/eval/runs", params, nil)
 	if err != nil {
 		return err
 	}
-	if asJSON {
+	if opts.AsJSON {
 		return printRawJSON(w, body)
 	}
 	var payload struct {
@@ -223,13 +335,39 @@ func writeEvalRuns(w io.Writer, criteriaID, traceID string, limit int, asJSON bo
 		fmt.Fprintln(w, string(body))
 		return nil
 	}
-	if len(payload.Runs) == 0 {
+	wantModel := strings.ToLower(strings.TrimSpace(opts.Model))
+	runs := make([]map[string]interface{}, 0, len(payload.Runs))
+	for _, r := range payload.Runs {
+		if wantModel != "" {
+			rm := strings.ToLower(strVal(r, "llm_model"))
+			if rm == "" {
+				rm = strings.ToLower(strVal(r, "model"))
+			}
+			if !strings.Contains(rm, wantModel) {
+				continue
+			}
+		}
+		if opts.MinScore != nil || opts.MaxScore != nil {
+			sc, ok := evalFloatVal(r, "score")
+			if !ok {
+				continue
+			}
+			if opts.MinScore != nil && sc < *opts.MinScore {
+				continue
+			}
+			if opts.MaxScore != nil && sc > *opts.MaxScore {
+				continue
+			}
+		}
+		runs = append(runs, r)
+	}
+	if len(runs) == 0 {
 		fmt.Fprintln(w, "No evaluation runs found.")
 		return nil
 	}
 	out := &output.Writer{Out: w, Err: os.Stderr}
-	rows := make([][]string, 0, len(payload.Runs))
-	for _, r := range payload.Runs {
+	rows := make([][]string, 0, len(runs))
+	for _, r := range runs {
 		rows = append(rows, []string{
 			strVal(r, "id"),
 			strVal(r, "criteria_id"),
@@ -334,7 +472,16 @@ func writeEvalRun(w io.Writer, criteriaID string, traceIDs []string, provider, m
 }
 
 func writePromptsList(w io.Writer, asJSON bool) error {
-	body, err := doJSONRequest(http.MethodGet, "/api/prompts", nil, nil)
+	return writePromptsListWithOptions(w, "", asJSON)
+}
+
+func writePromptsListWithOptions(w io.Writer, search string, asJSON bool) error {
+	params := url.Values{}
+	wantSearch := strings.ToLower(strings.TrimSpace(search))
+	if search != "" {
+		params.Set("q", search)
+	}
+	body, err := doJSONRequest(http.MethodGet, "/api/prompts", params, nil)
 	if err != nil {
 		return err
 	}
@@ -348,13 +495,25 @@ func writePromptsList(w io.Writer, asJSON bool) error {
 		fmt.Fprintln(w, string(body))
 		return nil
 	}
-	if len(payload.Prompts) == 0 {
+	prompts := make([]map[string]interface{}, 0, len(payload.Prompts))
+	for _, p := range payload.Prompts {
+		if wantSearch != "" {
+			id := strings.ToLower(strVal(p, "id"))
+			name := strings.ToLower(strVal(p, "name"))
+			desc := strings.ToLower(strVal(p, "description"))
+			if !strings.Contains(id, wantSearch) && !strings.Contains(name, wantSearch) && !strings.Contains(desc, wantSearch) {
+				continue
+			}
+		}
+		prompts = append(prompts, p)
+	}
+	if len(prompts) == 0 {
 		fmt.Fprintln(w, "No prompt templates found.")
 		return nil
 	}
 	out := &output.Writer{Out: w, Err: os.Stderr}
-	rows := make([][]string, 0, len(payload.Prompts))
-	for _, p := range payload.Prompts {
+	rows := make([][]string, 0, len(prompts))
+	for _, p := range prompts {
 		rows = append(rows, []string{
 			strVal(p, "id"),
 			output.Truncate(strVal(p, "name"), 36),

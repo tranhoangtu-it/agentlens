@@ -140,3 +140,69 @@ func TestPromptsCommands(t *testing.T) {
 		t.Fatal("expected error when v1 == v2")
 	}
 }
+
+func TestEvalAndPromptsFilters(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/eval/criteria":
+			if got := r.URL.Query().Get("enabled"); got != "true" {
+				t.Fatalf("expected enabled=true, got %q", got)
+			}
+			_, _ = w.Write([]byte(`{"criteria":[{"id":"cr-on","name":"Active Judge","score_type":"numeric","agent_name":"coder","enabled":true},{"id":"cr-off","name":"Disabled Judge","score_type":"numeric","agent_name":"coder","enabled":false}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/eval/runs":
+			q := r.URL.Query()
+			if q.Get("min_score") != "3.5" || q.Get("max_score") != "4.8" || q.Get("model") != "gpt-4o" {
+				t.Fatalf("unexpected eval runs query: %s", r.URL.RawQuery)
+			}
+			_, _ = w.Write([]byte(`{"runs":[{"id":"run-low","criteria_id":"cr-1","trace_id":"tr-1","score":2.0,"llm_model":"gpt-4o-mini","created_at":"2026-11-29T00:00:00Z"},{"id":"run-ok","criteria_id":"cr-1","trace_id":"tr-2","score":4.2,"llm_model":"gpt-4o-mini","created_at":"2026-11-29T00:00:00Z"},{"id":"run-other-model","criteria_id":"cr-1","trace_id":"tr-3","score":4.4,"llm_model":"claude-sonnet","created_at":"2026-11-29T00:00:00Z"}],"total":3}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/prompts":
+			if got := r.URL.Query().Get("q"); got != "planner" {
+				t.Fatalf("expected q=planner, got %q", got)
+			}
+			_, _ = w.Write([]byte(`{"prompts":[{"id":"pr-1","name":"planner-system","description":"planning step","latest_version":2,"updated_at":"2026-11-29T00:00:00Z"},{"id":"pr-2","name":"reviewer-system","description":"code review","latest_version":1,"updated_at":"2026-11-29T00:00:00Z"}]}`))
+		default:
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	var critBuf bytes.Buffer
+	if err := writeEvalCriteriaWithOptions(&critBuf, "", true, false); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(critBuf.String(), "Active Judge") || strings.Contains(critBuf.String(), "Disabled Judge") {
+		t.Fatalf("expected only enabled criteria in output, got:\n%s", critBuf.String())
+	}
+
+	minS, maxS := 3.5, 4.8
+	var runsBuf bytes.Buffer
+	if err := writeEvalRunsWithOptions(&runsBuf, evalRunsOptions{
+		Model:    "gpt-4o",
+		MinScore: &minS,
+		MaxScore: &maxS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	outRuns := runsBuf.String()
+	if !strings.Contains(outRuns, "run-ok") || strings.Contains(outRuns, "run-low") || strings.Contains(outRuns, "run-other-model") {
+		t.Fatalf("expected only run-ok after filters, got:\n%s", outRuns)
+	}
+
+	if err := writeEvalRunsWithOptions(&runsBuf, evalRunsOptions{
+		MinScore: &maxS,
+		MaxScore: &minS,
+	}); err == nil {
+		t.Fatal("expected error when min-score > max-score")
+	}
+
+	var promptsBuf bytes.Buffer
+	if err := writePromptsListWithOptions(&promptsBuf, "planner", false); err != nil {
+		t.Fatal(err)
+	}
+	outPrompts := promptsBuf.String()
+	if !strings.Contains(outPrompts, "planner-system") || strings.Contains(outPrompts, "reviewer-system") {
+		t.Fatalf("expected only planner-system after search, got:\n%s", outPrompts)
+	}
+}
