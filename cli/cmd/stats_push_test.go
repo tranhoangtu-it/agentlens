@@ -126,3 +126,40 @@ func TestTraceStatsDateBoundsQueryParams(t *testing.T) {
 		t.Fatalf("unexpected JSON stats output:\n%s", buf.String())
 	}
 }
+
+func TestPushDryRunOfflineValidation(t *testing.T) {
+	setupTestConfig(t, "http://127.0.0.1:1")
+
+	var singleOut bytes.Buffer
+	if err := runPushWithOptions(&singleOut, strings.NewReader(`{"trace_id":"t1","spans":[]}`), false, "", false, true, true); err != nil {
+		t.Fatalf("single dry-run failed: %v", err)
+	}
+	var singleDoc map[string]interface{}
+	if err := json.Unmarshal(singleOut.Bytes(), &singleDoc); err != nil {
+		t.Fatal(err)
+	}
+	if singleDoc["dry_run"] != true || singleDoc["valid"] != true || singleDoc["mode"] != "single" || singleDoc["count"] != float64(1) {
+		t.Fatalf("unexpected single dry-run output: %+v", singleDoc)
+	}
+
+	var batchOut bytes.Buffer
+	if err := runPushWithOptions(&batchOut, strings.NewReader("{\"trace_id\":\"a\"}\n{\"trace_id\":\"b\"}\n"), false, "", false, false, true); err != nil {
+		t.Fatalf("jsonl dry-run failed: %v", err)
+	}
+	if !strings.Contains(batchOut.String(), "Validated 2 trace payload(s) (jsonl, dry-run).") {
+		t.Fatalf("unexpected jsonl dry-run text: %q", batchOut.String())
+	}
+
+	var otlpOut bytes.Buffer
+	if err := runPushWithOptions(&otlpOut, strings.NewReader(`{"resourceSpans":[]}`), false, "", true, true, true); err != nil {
+		t.Fatalf("otlp dry-run failed: %v", err)
+	}
+	if !strings.Contains(otlpOut.String(), `"mode": "otlp"`) {
+		t.Fatalf("unexpected otlp dry-run JSON: %q", otlpOut.String())
+	}
+
+	var badOut bytes.Buffer
+	if err := runPushWithOptions(&badOut, strings.NewReader(`{not json`), false, "", false, true, true); err == nil {
+		t.Fatal("expected invalid JSON error during --dry-run")
+	}
+}

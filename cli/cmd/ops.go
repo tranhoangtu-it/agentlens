@@ -96,8 +96,10 @@ func writeHealth(w io.Writer, asJSON bool) error {
 // ---- agents -----------------------------------------------------------------
 
 var (
-	agentsStats bool
-	agentsJSON  bool
+	agentsStats  bool
+	agentsSearch string
+	agentsLimit  int
+	agentsJSON   bool
 )
 
 var agentsCmd = &cobra.Command{
@@ -105,21 +107,32 @@ var agentsCmd = &cobra.Command{
 	Short: "List distinct registered agent names and optional rolled-up metrics",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writeAgents(os.Stdout, agentsStats, agentsJSON)
+		return writeAgentsWithOptions(os.Stdout, agentsStats, agentsSearch, agentsLimit, agentsJSON)
 	},
 }
 
 func init() {
 	agentsCmd.Flags().BoolVar(&agentsStats, "stats", false, "Include trace count, error count, cost, and average duration per agent")
+	agentsCmd.Flags().StringVarP(&agentsSearch, "search", "q", "", "Filter agent names by case-insensitive substring")
+	agentsCmd.Flags().IntVar(&agentsLimit, "limit", 0, "Maximum number of agents to display")
 	agentsCmd.Flags().BoolVar(&agentsJSON, "json", false, "Output raw JSON")
 }
 
 func writeAgents(w io.Writer, withStats bool, asJSON bool) error {
+	return writeAgentsWithOptions(w, withStats, "", 0, asJSON)
+}
+
+func writeAgentsWithOptions(w io.Writer, withStats bool, search string, limit int, asJSON bool) error {
+	if limit < 0 {
+		return fmt.Errorf("--limit must be non-negative, got %d", limit)
+	}
+	wantSearch := strings.ToLower(strings.TrimSpace(search))
+
 	body, err := doJSONRequest(http.MethodGet, "/api/agents", nil, nil)
 	if err != nil {
 		return err
 	}
-	if !withStats && asJSON {
+	if !withStats && asJSON && wantSearch == "" && limit == 0 {
 		return printRawJSON(w, body)
 	}
 	var payload struct {
@@ -130,13 +143,26 @@ func writeAgents(w io.Writer, withStats bool, asJSON bool) error {
 		return nil
 	}
 	if !withStats {
-		if len(payload.Agents) == 0 {
+		filtered := make([]string, 0, len(payload.Agents))
+		for _, name := range payload.Agents {
+			if wantSearch != "" && !strings.Contains(strings.ToLower(name), wantSearch) {
+				continue
+			}
+			filtered = append(filtered, name)
+		}
+		if limit > 0 && len(filtered) > limit {
+			filtered = filtered[:limit]
+		}
+		out := &output.Writer{Out: w, Err: os.Stderr}
+		if asJSON {
+			return out.PrintJSON(map[string]interface{}{"agents": filtered})
+		}
+		if len(filtered) == 0 {
 			fmt.Fprintln(w, "No agents recorded.")
 			return nil
 		}
-		out := &output.Writer{Out: w, Err: os.Stderr}
-		rows := make([][]string, 0, len(payload.Agents))
-		for i, name := range payload.Agents {
+		rows := make([][]string, 0, len(filtered))
+		for i, name := range filtered {
 			rows = append(rows, []string{strconv.Itoa(i + 1), name})
 		}
 		out.PrintTable([]string{"#", "AGENT"}, rows)
@@ -166,6 +192,9 @@ func writeAgents(w io.Writer, withStats bool, asJSON bool) error {
 
 	merged := make([]AgentStats, 0, len(byName))
 	for _, entry := range byName {
+		if wantSearch != "" && !strings.Contains(strings.ToLower(entry.AgentName), wantSearch) {
+			continue
+		}
 		merged = append(merged, entry)
 	}
 	sort.Slice(merged, func(i, j int) bool {
@@ -174,6 +203,9 @@ func writeAgents(w io.Writer, withStats bool, asJSON bool) error {
 		}
 		return merged[i].AgentName < merged[j].AgentName
 	})
+	if limit > 0 && len(merged) > limit {
+		merged = merged[:limit]
+	}
 
 	out := &output.Writer{Out: w, Err: os.Stderr}
 	if asJSON {

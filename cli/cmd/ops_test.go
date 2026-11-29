@@ -206,4 +206,36 @@ func TestAlertRulesFiltersAndAgentsStats(t *testing.T) {
 	if len(agentsParsed.Agents) != 2 || agentsParsed.Agents[0].AgentName != "coder" || agentsParsed.Agents[1].AgentName != "idle-bot" || agentsParsed.Agents[1].Traces != 0 {
 		t.Fatalf("unexpected agents --stats JSON: %+v", agentsParsed)
 	}
+
+	var filteredNamesJSON bytes.Buffer
+	if err := writeAgentsWithOptions(&filteredNamesJSON, false, "COD", 1, true); err != nil {
+		t.Fatal(err)
+	}
+	var namesOnly struct {
+		Agents []string `json:"agents"`
+	}
+	if err := json.Unmarshal(filteredNamesJSON.Bytes(), &namesOnly); err != nil {
+		t.Fatal(err)
+	}
+	if len(namesOnly.Agents) != 1 || namesOnly.Agents[0] != "coder" {
+		t.Fatalf("unexpected filtered agents JSON: %+v", namesOnly)
+	}
+
+	var filteredStats bytes.Buffer
+	if err := writeAgentsWithOptions(&filteredStats, true, "idle", 1, true); err != nil {
+		t.Fatal(err)
+	}
+	var statsFiltered struct {
+		Agents []AgentStats `json:"agents"`
+	}
+	if err := json.Unmarshal(filteredStats.Bytes(), &statsFiltered); err != nil {
+		t.Fatal(err)
+	}
+	if len(statsFiltered.Agents) != 1 || statsFiltered.Agents[0].AgentName != "idle-bot" {
+		t.Fatalf("unexpected filtered agents --stats JSON: %+v", statsFiltered)
+	}
+
+	if err := writeAgentsWithOptions(&filteredStats, false, "", -1, false); err == nil {
+		t.Fatal("expected error for negative --limit")
+	}
 }
