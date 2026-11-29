@@ -3,6 +3,7 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -15,6 +16,8 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/tranhoangtu-it/agentlens/cli/internal/output"
 )
+
+var errPromptDiffDetected = errors.New("prompt version differences detected")
 
 // ---- eval -------------------------------------------------------------------
 
@@ -105,14 +108,16 @@ var promptsCmd = &cobra.Command{
 
 var (
 	promptsListSearch string
+	promptsListLimit  int
 	promptsListJSON   bool
 
 	promptsShowVersion int
 	promptsShowJSON    bool
 
-	promptsDiffV1   int
-	promptsDiffV2   int
-	promptsDiffJSON bool
+	promptsDiffV1       int
+	promptsDiffV2       int
+	promptsDiffExitCode bool
+	promptsDiffJSON     bool
 )
 
 var promptsListCmd = &cobra.Command{
@@ -120,7 +125,7 @@ var promptsListCmd = &cobra.Command{
 	Short: "List prompt templates",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writePromptsListWithOptions(os.Stdout, promptsListSearch, promptsListJSON)
+		return writePromptsListWithOptions(os.Stdout, promptsListSearch, promptsListLimit, promptsListJSON)
 	},
 }
 
@@ -138,7 +143,7 @@ var promptsDiffCmd = &cobra.Command{
 	Short: "Show unified diff between two versions of a prompt",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writePromptDiff(os.Stdout, args[0], promptsDiffV1, promptsDiffV2, promptsDiffJSON)
+		return writePromptDiffWithOptions(os.Stdout, args[0], promptsDiffV1, promptsDiffV2, promptsDiffJSON, promptsDiffExitCode)
 	},
 }
 
@@ -170,6 +175,7 @@ func init() {
 	evalCmd.AddCommand(evalRunCmd)
 
 	promptsListCmd.Flags().StringVarP(&promptsListSearch, "search", "q", "", "Filter prompt templates by ID, name, or description")
+	promptsListCmd.Flags().IntVar(&promptsListLimit, "limit", 0, "Maximum prompt templates to display (0 = unlimited)")
 	promptsListCmd.Flags().BoolVar(&promptsListJSON, "json", false, "Output raw JSON")
 
 	promptsShowCmd.Flags().IntVar(&promptsShowVersion, "version", 0, "Show a specific version number")
@@ -179,6 +185,7 @@ func init() {
 	promptsDiffCmd.Flags().IntVar(&promptsDiffV2, "v2", 0, "Second version number (required)")
 	_ = promptsDiffCmd.MarkFlagRequired("v1")
 	_ = promptsDiffCmd.MarkFlagRequired("v2")
+	promptsDiffCmd.Flags().BoolVar(&promptsDiffExitCode, "exit-code", false, "Exit non-zero when differences exist between v1 and v2")
 	promptsDiffCmd.Flags().BoolVar(&promptsDiffJSON, "json", false, "Output raw JSON")
 
 	promptsCmd.AddCommand(promptsListCmd)
@@ -472,20 +479,26 @@ func writeEvalRun(w io.Writer, criteriaID string, traceIDs []string, provider, m
 }
 
 func writePromptsList(w io.Writer, asJSON bool) error {
-	return writePromptsListWithOptions(w, "", asJSON)
+	return writePromptsListWithOptions(w, "", 0, asJSON)
 }
 
-func writePromptsListWithOptions(w io.Writer, search string, asJSON bool) error {
+func writePromptsListWithOptions(w io.Writer, search string, limit int, asJSON bool) error {
+	if limit < 0 {
+		return fmt.Errorf("--limit must be non-negative, got %d", limit)
+	}
 	params := url.Values{}
 	wantSearch := strings.ToLower(strings.TrimSpace(search))
 	if search != "" {
 		params.Set("q", search)
 	}
+	if limit > 0 {
+		params.Set("limit", strconv.Itoa(limit))
+	}
 	body, err := doJSONRequest(http.MethodGet, "/api/prompts", params, nil)
 	if err != nil {
 		return err
 	}
-	if asJSON {
+	if asJSON && wantSearch == "" && limit == 0 {
 		return printRawJSON(w, body)
 	}
 	var payload struct {
@@ -507,11 +520,20 @@ func writePromptsListWithOptions(w io.Writer, search string, asJSON bool) error 
 		}
 		prompts = append(prompts, p)
 	}
+	if limit > 0 && len(prompts) > limit {
+		prompts = prompts[:limit]
+	}
+	out := &output.Writer{Out: w, Err: os.Stderr}
+	if asJSON {
+		return out.PrintJSON(map[string]interface{}{
+			"prompts": prompts,
+			"total":   len(prompts),
+		})
+	}
 	if len(prompts) == 0 {
 		fmt.Fprintln(w, "No prompt templates found.")
 		return nil
 	}
-	out := &output.Writer{Out: w, Err: os.Stderr}
 	rows := make([][]string, 0, len(prompts))
 	for _, p := range prompts {
 		rows = append(rows, []string{
@@ -574,6 +596,10 @@ func writePromptShow(w io.Writer, promptID string, version int, asJSON bool) err
 }
 
 func writePromptDiff(w io.Writer, promptID string, v1, v2 int, asJSON bool) error {
+	return writePromptDiffWithOptions(w, promptID, v1, v2, asJSON, false)
+}
+
+func writePromptDiffWithOptions(w io.Writer, promptID string, v1, v2 int, asJSON, exitCode bool) error {
 	if promptID == "" {
 		return fmt.Errorf("prompt-id must not be empty")
 	}
@@ -591,13 +617,23 @@ func writePromptDiff(w io.Writer, promptID string, v1, v2 int, asJSON bool) erro
 	if err != nil {
 		return err
 	}
-	if asJSON {
-		return printRawJSON(w, body)
-	}
 	var payload struct {
 		V1   int    `json:"v1"`
 		V2   int    `json:"v2"`
 		Diff string `json:"diff"`
+	}
+	hasDiff := false
+	if uerr := json.Unmarshal(body, &payload); uerr == nil {
+		hasDiff = strings.TrimSpace(payload.Diff) != ""
+	}
+	if asJSON {
+		if err := printRawJSON(w, body); err != nil {
+			return err
+		}
+		if exitCode && hasDiff {
+			return errPromptDiffDetected
+		}
+		return nil
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
 		fmt.Fprintln(w, string(body))
@@ -610,6 +646,9 @@ func writePromptDiff(w io.Writer, promptID string, v1, v2 int, asJSON bool) erro
 	fmt.Fprint(w, payload.Diff)
 	if payload.Diff[len(payload.Diff)-1] != '\n' {
 		fmt.Fprintln(w)
+	}
+	if exitCode && hasDiff {
+		return errPromptDiffDetected
 	}
 	return nil
 }

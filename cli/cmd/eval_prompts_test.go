@@ -198,11 +198,63 @@ func TestEvalAndPromptsFilters(t *testing.T) {
 	}
 
 	var promptsBuf bytes.Buffer
-	if err := writePromptsListWithOptions(&promptsBuf, "planner", false); err != nil {
+	if err := writePromptsListWithOptions(&promptsBuf, "planner", 0, false); err != nil {
 		t.Fatal(err)
 	}
 	outPrompts := promptsBuf.String()
 	if !strings.Contains(outPrompts, "planner-system") || strings.Contains(outPrompts, "reviewer-system") {
 		t.Fatalf("expected only planner-system after search, got:\n%s", outPrompts)
+	}
+}
+
+func TestPromptsListLimitAndDiffExitCode(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/prompts":
+			_, _ = w.Write([]byte(`{"prompts":[{"id":"pr-1","name":"planner","latest_version":2,"updated_at":"2026-11-29T00:00:00Z"},{"id":"pr-2","name":"coder","latest_version":1,"updated_at":"2026-11-29T00:00:00Z"},{"id":"pr-3","name":"reviewer","latest_version":3,"updated_at":"2026-11-29T00:00:00Z"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/prompts/pr-changed/diff":
+			_, _ = w.Write([]byte(`{"v1":1,"v2":2,"diff":"--- v1\n+++ v2\n-old\n+new\n"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/prompts/pr-same/diff":
+			_, _ = w.Write([]byte(`{"v1":1,"v2":2,"diff":""}`))
+		default:
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	var negBuf bytes.Buffer
+	if err := writePromptsListWithOptions(&negBuf, "", -1, false); err == nil {
+		t.Fatal("expected error for negative --limit")
+	}
+
+	var limitJSON bytes.Buffer
+	if err := writePromptsListWithOptions(&limitJSON, "", 2, true); err != nil {
+		t.Fatalf("prompts list --limit JSON failed: %v", err)
+	}
+	var parsed struct {
+		Prompts []map[string]interface{} `json:"prompts"`
+		Total   int                      `json:"total"`
+	}
+	if err := json.Unmarshal(limitJSON.Bytes(), &parsed); err != nil {
+		t.Fatalf("invalid JSON: %v\n%s", err, limitJSON.String())
+	}
+	if parsed.Total != 2 || len(parsed.Prompts) != 2 {
+		t.Fatalf("expected 2 prompts after --limit 2, got total=%d len=%d", parsed.Total, len(parsed.Prompts))
+	}
+
+	var sameBuf bytes.Buffer
+	if err := writePromptDiffWithOptions(&sameBuf, "pr-same", 1, 2, false, true); err != nil {
+		t.Fatalf("expected nil on empty prompt diff with --exit-code, got %v", err)
+	}
+
+	var changedJSON bytes.Buffer
+	err := writePromptDiffWithOptions(&changedJSON, "pr-changed", 1, 2, true, true)
+	if err == nil {
+		t.Fatal("expected error on non-empty prompt diff with --exit-code")
+	}
+	if !strings.Contains(changedJSON.String(), "+new") {
+		t.Fatalf("expected diff JSON still written before exit-code error:\n%s", changedJSON.String())
 	}
 }

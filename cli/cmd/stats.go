@@ -3,6 +3,7 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -10,10 +11,13 @@ import (
 	"os"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/tranhoangtu-it/agentlens/cli/internal/output"
 )
+
+var errStatsThresholdExceeded = errors.New("trace stats threshold exceeded")
 
 type traceRecord struct {
 	ID           string   `json:"id"`
@@ -46,40 +50,60 @@ type TraceStatsReport struct {
 	AvgCostUSD    float64      `json:"avg_cost_usd"`
 	P50DurationMs float64      `json:"p50_duration_ms"`
 	P95DurationMs float64      `json:"p95_duration_ms"`
+	P99DurationMs float64      `json:"p99_duration_ms"`
 	Agents        []AgentStats `json:"agents"`
 }
 
 type traceStatsOptions struct {
-	Agent    string
-	Status   string
-	FromDate string
-	ToDate   string
-	Limit    int
-	AsJSON   bool
+	Agent        string
+	Status       string
+	FromDate     string
+	ToDate       string
+	Limit        int
+	AsJSON       bool
+	MaxErrorRate *float64
+	MaxP95Ms     *float64
+	MaxCost      *float64
 }
 
 var (
-	statsAgent  string
-	statsStatus string
-	statsFrom   string
-	statsTo     string
-	statsLimit  int
-	statsJSON   bool
+	statsAgent        string
+	statsStatus       string
+	statsFrom         string
+	statsTo           string
+	statsLimit        int
+	statsJSON         bool
+	statsMaxErrorRate float64
+	statsMaxP95Ms     float64
+	statsMaxCost      float64
 )
 
 var statsCmd = &cobra.Command{
 	Use:   "stats",
-	Short: "Summarize trace counts, error rate, cost, and P50/P95 latency",
+	Short: "Summarize trace counts, error rate, cost, and P50/P95/P99 latency",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writeTraceStatsWithOptions(os.Stdout, traceStatsOptions{
+		opts := traceStatsOptions{
 			Agent:    statsAgent,
 			Status:   statsStatus,
 			FromDate: statsFrom,
 			ToDate:   statsTo,
 			Limit:    statsLimit,
 			AsJSON:   statsJSON,
-		})
+		}
+		if cmd.Flags().Changed("max-error-rate") {
+			v := statsMaxErrorRate
+			opts.MaxErrorRate = &v
+		}
+		if cmd.Flags().Changed("max-p95-ms") {
+			v := statsMaxP95Ms
+			opts.MaxP95Ms = &v
+		}
+		if cmd.Flags().Changed("max-cost") {
+			v := statsMaxCost
+			opts.MaxCost = &v
+		}
+		return writeTraceStatsWithOptions(os.Stdout, opts)
 	},
 }
 
@@ -89,6 +113,9 @@ func init() {
 	statsCmd.Flags().StringVar(&statsFrom, "from", "", "ISO date lower bound on created_at")
 	statsCmd.Flags().StringVar(&statsTo, "to", "", "ISO date upper bound on created_at")
 	statsCmd.Flags().IntVar(&statsLimit, "limit", 200, "Maximum traces to sample (1..200)")
+	statsCmd.Flags().Float64Var(&statsMaxErrorRate, "max-error-rate", 0, "Exit non-zero if error rate (%) exceeds this threshold (0..100)")
+	statsCmd.Flags().Float64Var(&statsMaxP95Ms, "max-p95-ms", 0, "Exit non-zero if P95 latency (ms) exceeds this threshold (> 0)")
+	statsCmd.Flags().Float64Var(&statsMaxCost, "max-cost", 0, "Exit non-zero if total cost (USD) exceeds this threshold (>= 0)")
 	statsCmd.Flags().BoolVar(&statsJSON, "json", false, "Output JSON report")
 }
 
@@ -101,9 +128,42 @@ func writeTraceStats(w io.Writer, agent, status string, limit int, asJSON bool) 
 	})
 }
 
+func validateStatsThresholds(opts traceStatsOptions) error {
+	if opts.MaxErrorRate != nil && (math.IsNaN(*opts.MaxErrorRate) || *opts.MaxErrorRate < 0 || *opts.MaxErrorRate > 100) {
+		return fmt.Errorf("--max-error-rate must be between 0 and 100")
+	}
+	if opts.MaxP95Ms != nil && (math.IsNaN(*opts.MaxP95Ms) || *opts.MaxP95Ms <= 0) {
+		return fmt.Errorf("--max-p95-ms must be positive")
+	}
+	if opts.MaxCost != nil && (math.IsNaN(*opts.MaxCost) || *opts.MaxCost < 0) {
+		return fmt.Errorf("--max-cost must be non-negative")
+	}
+	return nil
+}
+
+func checkStatsThresholds(report TraceStatsReport, opts traceStatsOptions) error {
+	var breaches []string
+	if opts.MaxErrorRate != nil && report.ErrorRatePct > *opts.MaxErrorRate {
+		breaches = append(breaches, fmt.Sprintf("error rate %.1f%% > %.1f%%", report.ErrorRatePct, *opts.MaxErrorRate))
+	}
+	if opts.MaxP95Ms != nil && report.P95DurationMs > *opts.MaxP95Ms {
+		breaches = append(breaches, fmt.Sprintf("P95 latency %.0fms > %.0fms", report.P95DurationMs, *opts.MaxP95Ms))
+	}
+	if opts.MaxCost != nil && report.TotalCostUSD > *opts.MaxCost {
+		breaches = append(breaches, fmt.Sprintf("total cost $%.6f > $%.6f", report.TotalCostUSD, *opts.MaxCost))
+	}
+	if len(breaches) > 0 {
+		return fmt.Errorf("%w: %s", errStatsThresholdExceeded, strings.Join(breaches, "; "))
+	}
+	return nil
+}
+
 func writeTraceStatsWithOptions(w io.Writer, opts traceStatsOptions) error {
 	if opts.Limit < 1 || opts.Limit > 200 {
 		return fmt.Errorf("--limit must be between 1 and 200")
+	}
+	if err := validateStatsThresholds(opts); err != nil {
+		return err
 	}
 	client, err := newClient()
 	if err != nil {
@@ -144,18 +204,21 @@ func writeTraceStatsWithOptions(w io.Writer, opts traceStatsOptions) error {
 
 	out := &output.Writer{Out: w, Err: os.Stderr}
 	if opts.AsJSON {
-		return out.PrintJSON(report)
+		if err := out.PrintJSON(report); err != nil {
+			return err
+		}
+		return checkStatsThresholds(report, opts)
 	}
 
 	fmt.Fprintf(w, "Traces   : %d fetched (total matching: %d)\n", report.TotalFetched, report.TotalMatching)
 	fmt.Fprintf(w, "Status   : %d completed, %d error (%.1f%%), %d running\n",
 		report.Completed, report.Error, report.ErrorRatePct, report.Running)
 	fmt.Fprintf(w, "Cost     : $%.6f total ($%.6f avg/trace)\n", report.TotalCostUSD, report.AvgCostUSD)
-	fmt.Fprintf(w, "Latency  : P50=%.0fms  P95=%.0fms\n\n", report.P50DurationMs, report.P95DurationMs)
+	fmt.Fprintf(w, "Latency  : P50=%.0fms  P95=%.0fms  P99=%.0fms\n\n", report.P50DurationMs, report.P95DurationMs, report.P99DurationMs)
 
 	if len(report.Agents) == 0 {
 		fmt.Fprintln(w, "No agent traces found.")
-		return nil
+		return checkStatsThresholds(report, opts)
 	}
 
 	headers := []string{"AGENT", "TRACES", "ERRORS", "TOTAL COST", "AVG DURATION"}
@@ -170,7 +233,7 @@ func writeTraceStatsWithOptions(w io.Writer, opts traceStatsOptions) error {
 		})
 	}
 	out.PrintTable(headers, rows)
-	return nil
+	return checkStatsThresholds(report, opts)
 }
 
 func decodeTraceList(body []byte) ([]traceRecord, int, error) {
@@ -252,6 +315,7 @@ func computeTraceStats(records []traceRecord, totalMatching int) TraceStatsRepor
 	}
 	report.P50DurationMs = percentileNearestRank(durations, 0.50)
 	report.P95DurationMs = percentileNearestRank(durations, 0.95)
+	report.P99DurationMs = percentileNearestRank(durations, 0.99)
 
 	agents := make([]AgentStats, 0, len(byAgent))
 	for name, a := range byAgent {

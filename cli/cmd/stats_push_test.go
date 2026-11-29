@@ -163,3 +163,65 @@ func TestPushDryRunOfflineValidation(t *testing.T) {
 		t.Fatal("expected invalid JSON error during --dry-run")
 	}
 }
+
+func TestTraceStatsP99AndSLOThresholds(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"total": 4,
+			"traces": [
+				{"id":"t1","agent_name":"planner","status":"completed","duration_ms":100,"total_cost_usd":0.10},
+				{"id":"t2","agent_name":"planner","status":"error","duration_ms":200,"total_cost_usd":0.20},
+				{"id":"t3","agent_name":"coder","status":"completed","duration_ms":400,"total_cost_usd":0.30},
+				{"id":"t4","agent_name":"coder","status":"completed","duration_ms":1000,"total_cost_usd":0.40}
+			]
+		}`))
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	// Invalid thresholds rejected offline before contacting server.
+	badRate := 105.0
+	var dummy bytes.Buffer
+	if err := writeTraceStatsWithOptions(&dummy, traceStatsOptions{Limit: 10, MaxErrorRate: &badRate}); err == nil {
+		t.Fatal("expected invalid --max-error-rate error")
+	}
+	badP95 := 0.0
+	if err := writeTraceStatsWithOptions(&dummy, traceStatsOptions{Limit: 10, MaxP95Ms: &badP95}); err == nil {
+		t.Fatal("expected invalid --max-p95-ms error")
+	}
+
+	// Passing SLO thresholds report P99 and return nil.
+	maxErrPass := 25.0
+	maxP95Pass := 1000.0
+	maxCostPass := 1.0
+	var passBuf bytes.Buffer
+	if err := writeTraceStatsWithOptions(&passBuf, traceStatsOptions{
+		Limit:        50,
+		MaxErrorRate: &maxErrPass,
+		MaxP95Ms:     &maxP95Pass,
+		MaxCost:      &maxCostPass,
+	}); err != nil {
+		t.Fatalf("expected SLOs to pass, got %v", err)
+	}
+	if !strings.Contains(passBuf.String(), "P99=1000ms") {
+		t.Fatalf("expected P99=1000ms in output:\n%s", passBuf.String())
+	}
+
+	// Breaching SLO thresholds still prints JSON output and returns error.
+	maxErrFail := 10.0
+	maxCostFail := 0.50
+	var failJSON bytes.Buffer
+	err := writeTraceStatsWithOptions(&failJSON, traceStatsOptions{
+		Limit:        50,
+		AsJSON:       true,
+		MaxErrorRate: &maxErrFail,
+		MaxCost:      &maxCostFail,
+	})
+	if err == nil || !strings.Contains(err.Error(), "error rate") || !strings.Contains(err.Error(), "total cost") {
+		t.Fatalf("expected threshold breach error, got %v", err)
+	}
+	if !strings.Contains(failJSON.String(), `"p99_duration_ms": 1000`) {
+		t.Fatalf("expected p99_duration_ms in JSON output:\n%s", failJSON.String())
+	}
+}
