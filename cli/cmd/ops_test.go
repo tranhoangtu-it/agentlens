@@ -239,3 +239,75 @@ func TestAlertRulesFiltersAndAgentsStats(t *testing.T) {
 		t.Fatal("expected error for negative --limit")
 	}
 }
+
+func TestHealthAlertsThresholdAndAgentsSort(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/health":
+			_, _ = w.Write([]byte(`{"status":"degraded","db":"error"}`))
+		case "/api/alerts/summary":
+			_, _ = w.Write([]byte(`{"unresolved_count":4}`))
+		case "/api/agents":
+			_, _ = w.Write([]byte(`{"agents":["alpha","zeta","beta"]}`))
+		case "/api/traces":
+			_, _ = w.Write([]byte(`{"traces":[
+				{"id":"t1","agent_name":"alpha","status":"completed","duration_ms":100,"total_cost_usd":0.01},
+				{"id":"t2","agent_name":"alpha","status":"completed","duration_ms":120,"total_cost_usd":0.01},
+				{"id":"t3","agent_name":"beta","status":"error","duration_ms":900,"total_cost_usd":0.50}
+			],"total":3}`))
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	var healthErrBuf bytes.Buffer
+	if err := writeHealthWithOptions(&healthErrBuf, true, true); err == nil {
+		t.Fatal("expected unhealthy error when --exit-code is set")
+	}
+	if !strings.Contains(healthErrBuf.String(), `"degraded"`) {
+		t.Fatalf("expected health JSON written before returning error:\n%s", healthErrBuf.String())
+	}
+
+	var negMax bytes.Buffer
+	negVal := -1
+	if err := writeAlertsSummaryWithOptions(&negMax, &negVal, false); err == nil {
+		t.Fatal("expected error for negative --max-unresolved")
+	}
+
+	okMax := 4
+	var sumPass bytes.Buffer
+	if err := writeAlertsSummaryWithOptions(&sumPass, &okMax, true); err != nil {
+		t.Fatalf("expected max-unresolved=4 to pass when count==4: %v", err)
+	}
+
+	failMax := 2
+	var sumFail bytes.Buffer
+	if err := writeAlertsSummaryWithOptions(&sumFail, &failMax, true); err == nil {
+		t.Fatal("expected error when unresolved count (4) > 2")
+	}
+	if !strings.Contains(sumFail.String(), `"unresolved_count": 4`) {
+		t.Fatalf("expected summary JSON written before threshold error:\n%s", sumFail.String())
+	}
+
+	var badSort bytes.Buffer
+	if err := writeAgentsSorted(&badSort, true, "", 0, "invalid", false); err == nil {
+		t.Fatal("expected error for invalid --sort")
+	}
+
+	var costSorted bytes.Buffer
+	if err := writeAgentsSorted(&costSorted, true, "", 0, "cost", true); err != nil {
+		t.Fatalf("agents --stats --sort cost failed: %v", err)
+	}
+	var parsed struct {
+		Agents []AgentStats `json:"agents"`
+	}
+	if err := json.Unmarshal(costSorted.Bytes(), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed.Agents) != 3 || parsed.Agents[0].AgentName != "beta" {
+		t.Fatalf("expected beta first when sorted by cost, got %+v", parsed.Agents)
+	}
+}

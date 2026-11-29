@@ -3,6 +3,7 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,11 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/tranhoangtu-it/agentlens/cli/internal/output"
+)
+
+var (
+	errServerUnhealthy          = errors.New("agentlens server is unhealthy")
+	errUnresolvedAlertsExceeded = errors.New("unresolved alerts exceeded threshold")
 )
 
 func doJSONRequest(method, path string, params url.Values, body interface{}) ([]byte, error) {
@@ -60,36 +66,74 @@ func printRawJSON(w io.Writer, body []byte) error {
 
 // ---- health -----------------------------------------------------------------
 
-var healthJSON bool
+var (
+	healthJSON     bool
+	healthExitCode bool
+)
 
 var healthCmd = &cobra.Command{
 	Use:   "health",
 	Short: "Check AgentLens server and database health",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writeHealth(os.Stdout, healthJSON)
+		return writeHealthWithOptions(os.Stdout, healthJSON, healthExitCode)
 	},
 }
 
 func init() {
 	healthCmd.Flags().BoolVar(&healthJSON, "json", false, "Output raw JSON")
+	healthCmd.Flags().BoolVar(&healthExitCode, "exit-code", false, "Exit non-zero when server or DB status is unhealthy")
+}
+
+func isHealthyStatus(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "ok", "healthy", "connected", "up":
+		return true
+	default:
+		return false
+	}
 }
 
 func writeHealth(w io.Writer, asJSON bool) error {
+	return writeHealthWithOptions(w, asJSON, false)
+}
+
+func writeHealthWithOptions(w io.Writer, asJSON, exitCode bool) error {
 	body, err := doJSONRequest(http.MethodGet, "/api/health", nil, nil)
 	if err != nil {
 		return err
 	}
-	if asJSON {
-		return printRawJSON(w, body)
-	}
 	var payload map[string]interface{}
-	if err := json.Unmarshal(body, &payload); err != nil {
-		fmt.Fprintln(w, string(body))
+	parsedErr := json.Unmarshal(body, &payload)
+	if asJSON {
+		if err := printRawJSON(w, body); err != nil {
+			return err
+		}
+		if exitCode {
+			if parsedErr != nil {
+				return fmt.Errorf("%w: invalid health payload", errServerUnhealthy)
+			}
+			st, db := strVal(payload, "status"), strVal(payload, "db")
+			if !isHealthyStatus(st) || (db != "" && !isHealthyStatus(db)) {
+				return fmt.Errorf("%w (status=%s db=%s)", errServerUnhealthy, st, db)
+			}
+		}
 		return nil
 	}
-	fmt.Fprintf(w, "Status   : %s\n", strVal(payload, "status"))
-	fmt.Fprintf(w, "Database : %s\n", strVal(payload, "db"))
+	if parsedErr != nil {
+		fmt.Fprintln(w, string(body))
+		if exitCode {
+			return fmt.Errorf("%w: invalid health payload", errServerUnhealthy)
+		}
+		return nil
+	}
+	st := strVal(payload, "status")
+	db := strVal(payload, "db")
+	fmt.Fprintf(w, "Status   : %s\n", st)
+	fmt.Fprintf(w, "Database : %s\n", db)
+	if exitCode && (!isHealthyStatus(st) || (db != "" && !isHealthyStatus(db))) {
+		return fmt.Errorf("%w (status=%s db=%s)", errServerUnhealthy, st, db)
+	}
 	return nil
 }
 
@@ -99,6 +143,7 @@ var (
 	agentsStats  bool
 	agentsSearch string
 	agentsLimit  int
+	agentsSort   string
 	agentsJSON   bool
 )
 
@@ -107,7 +152,7 @@ var agentsCmd = &cobra.Command{
 	Short: "List distinct registered agent names and optional rolled-up metrics",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writeAgentsWithOptions(os.Stdout, agentsStats, agentsSearch, agentsLimit, agentsJSON)
+		return writeAgentsSorted(os.Stdout, agentsStats, agentsSearch, agentsLimit, agentsSort, agentsJSON)
 	},
 }
 
@@ -115,16 +160,38 @@ func init() {
 	agentsCmd.Flags().BoolVar(&agentsStats, "stats", false, "Include trace count, error count, cost, and average duration per agent")
 	agentsCmd.Flags().StringVarP(&agentsSearch, "search", "q", "", "Filter agent names by case-insensitive substring")
 	agentsCmd.Flags().IntVar(&agentsLimit, "limit", 0, "Maximum number of agents to display")
+	agentsCmd.Flags().StringVar(&agentsSort, "sort", "traces", "Sort agent stats by: traces, errors, cost, duration, name")
 	agentsCmd.Flags().BoolVar(&agentsJSON, "json", false, "Output raw JSON")
 }
 
 func writeAgents(w io.Writer, withStats bool, asJSON bool) error {
-	return writeAgentsWithOptions(w, withStats, "", 0, asJSON)
+	return writeAgentsSorted(w, withStats, "", 0, "traces", asJSON)
 }
 
 func writeAgentsWithOptions(w io.Writer, withStats bool, search string, limit int, asJSON bool) error {
+	return writeAgentsSorted(w, withStats, search, limit, "traces", asJSON)
+}
+
+func validateAgentsSort(raw string) (string, error) {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	if norm == "" {
+		return "traces", nil
+	}
+	switch norm {
+	case "traces", "errors", "cost", "duration", "name":
+		return norm, nil
+	default:
+		return "", fmt.Errorf("invalid --sort %q: expected traces, errors, cost, duration, or name", raw)
+	}
+}
+
+func writeAgentsSorted(w io.Writer, withStats bool, search string, limit int, sortBy string, asJSON bool) error {
 	if limit < 0 {
 		return fmt.Errorf("--limit must be non-negative, got %d", limit)
+	}
+	wantSort, err := validateAgentsSort(sortBy)
+	if err != nil {
+		return err
 	}
 	wantSearch := strings.ToLower(strings.TrimSpace(search))
 
@@ -132,7 +199,7 @@ func writeAgentsWithOptions(w io.Writer, withStats bool, search string, limit in
 	if err != nil {
 		return err
 	}
-	if !withStats && asJSON && wantSearch == "" && limit == 0 {
+	if !withStats && asJSON && wantSearch == "" && limit == 0 && wantSort != "name" {
 		return printRawJSON(w, body)
 	}
 	var payload struct {
@@ -149,6 +216,9 @@ func writeAgentsWithOptions(w io.Writer, withStats bool, search string, limit in
 				continue
 			}
 			filtered = append(filtered, name)
+		}
+		if wantSort == "name" {
+			sort.Strings(filtered)
 		}
 		if limit > 0 && len(filtered) > limit {
 			filtered = filtered[:limit]
@@ -198,8 +268,25 @@ func writeAgentsWithOptions(w io.Writer, withStats bool, search string, limit in
 		merged = append(merged, entry)
 	}
 	sort.Slice(merged, func(i, j int) bool {
-		if merged[i].Traces != merged[j].Traces {
-			return merged[i].Traces > merged[j].Traces
+		switch wantSort {
+		case "errors":
+			if merged[i].Errors != merged[j].Errors {
+				return merged[i].Errors > merged[j].Errors
+			}
+		case "cost":
+			if merged[i].TotalCostUSD != merged[j].TotalCostUSD {
+				return merged[i].TotalCostUSD > merged[j].TotalCostUSD
+			}
+		case "duration":
+			if merged[i].AvgDurationMs != merged[j].AvgDurationMs {
+				return merged[i].AvgDurationMs > merged[j].AvgDurationMs
+			}
+		case "name":
+			return merged[i].AgentName < merged[j].AgentName
+		default:
+			if merged[i].Traces != merged[j].Traces {
+				return merged[i].Traces > merged[j].Traces
+			}
 		}
 		return merged[i].AgentName < merged[j].AgentName
 	})
@@ -238,18 +325,19 @@ var alertsCmd = &cobra.Command{
 }
 
 var (
-	alertsListAgent        string
-	alertsListSeverity     string
-	alertsListUnresolved   bool
-	alertsListLimit        int
-	alertsListOffset       int
-	alertsListJSON         bool
-	alertsRulesAgent       string
-	alertsRulesMetric      string
-	alertsRulesOnlyEnabled bool
-	alertsRulesJSON        bool
-	alertsSummaryJSON      bool
-	alertsResolveJSON      bool
+	alertsListAgent            string
+	alertsListSeverity         string
+	alertsListUnresolved       bool
+	alertsListLimit            int
+	alertsListOffset           int
+	alertsListJSON             bool
+	alertsRulesAgent           string
+	alertsRulesMetric          string
+	alertsRulesOnlyEnabled     bool
+	alertsRulesJSON            bool
+	alertsSummaryJSON          bool
+	alertsSummaryMaxUnresolved int
+	alertsResolveJSON          bool
 )
 
 var alertsListCmd = &cobra.Command{
@@ -289,7 +377,12 @@ var alertsSummaryCmd = &cobra.Command{
 	Short: "Show unresolved alert count",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writeAlertsSummary(os.Stdout, alertsSummaryJSON)
+		var maxPtr *int
+		if cmd.Flags().Changed("max-unresolved") || alertsSummaryMaxUnresolved >= 0 {
+			val := alertsSummaryMaxUnresolved
+			maxPtr = &val
+		}
+		return writeAlertsSummaryWithOptions(os.Stdout, maxPtr, alertsSummaryJSON)
 	},
 }
 
@@ -315,6 +408,7 @@ func init() {
 	alertsRulesCmd.Flags().BoolVar(&alertsRulesOnlyEnabled, "only-enabled", false, "Only show enabled alert rules")
 	alertsRulesCmd.Flags().BoolVar(&alertsRulesJSON, "json", false, "Output raw JSON")
 	alertsSummaryCmd.Flags().BoolVar(&alertsSummaryJSON, "json", false, "Output raw JSON")
+	alertsSummaryCmd.Flags().IntVar(&alertsSummaryMaxUnresolved, "max-unresolved", -1, "Fail with exit code 1 if unresolved alerts exceed threshold (-1 disables)")
 	alertsResolveCmd.Flags().BoolVar(&alertsResolveJSON, "json", false, "Output raw JSON")
 
 	alertsCmd.AddCommand(alertsListCmd)
@@ -440,19 +534,43 @@ func writeAlertRules(w io.Writer, agent, metric string, onlyEnabled bool, asJSON
 }
 
 func writeAlertsSummary(w io.Writer, asJSON bool) error {
+	return writeAlertsSummaryWithOptions(w, nil, asJSON)
+}
+
+func writeAlertsSummaryWithOptions(w io.Writer, maxUnresolved *int, asJSON bool) error {
+	if maxUnresolved != nil && *maxUnresolved < 0 {
+		return fmt.Errorf("--max-unresolved must be non-negative, got %d", *maxUnresolved)
+	}
 	body, err := doJSONRequest(http.MethodGet, "/api/alerts/summary", nil, nil)
 	if err != nil {
 		return err
 	}
+	var parsed struct {
+		UnresolvedCount int `json:"unresolved_count"`
+	}
+	parseErr := json.Unmarshal(body, &parsed)
 	if asJSON {
-		return printRawJSON(w, body)
-	}
-	var payload map[string]interface{}
-	if err := json.Unmarshal(body, &payload); err != nil {
+		if err := printRawJSON(w, body); err != nil {
+			return err
+		}
+	} else if parseErr != nil {
 		fmt.Fprintln(w, string(body))
-		return nil
+	} else {
+		fmt.Fprintf(w, "Unresolved Alerts : %d\n", parsed.UnresolvedCount)
 	}
-	fmt.Fprintf(w, "Unresolved Alerts : %s\n", strVal(payload, "unresolved_count"))
+	if maxUnresolved != nil {
+		if parseErr != nil {
+			return fmt.Errorf("parsing alerts summary: %w", parseErr)
+		}
+		if parsed.UnresolvedCount > *maxUnresolved {
+			return fmt.Errorf(
+				"%w: unresolved_count=%d exceeds max_unresolved=%d",
+				errUnresolvedAlertsExceeded,
+				parsed.UnresolvedCount,
+				*maxUnresolved,
+			)
+		}
+	}
 	return nil
 }
 

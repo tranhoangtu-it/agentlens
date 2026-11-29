@@ -93,7 +93,7 @@ LangChain, CrewAI, AutoGen, LlamaIndex, Google ADK, MCP, Semantic Kernel (stub)
 ### Developer Tools
 | Tool | Description |
 |------|-------------|
-| Go CLI | `agentlens traces list/show/tail/diff`, stdin pipe |
+| Go CLI | `agentlens traces`, `agents --stats --sort`, `health --exit-code`, `alerts summary --max-unresolved`, `stats`, `prompts` |
 | VS Code Extension | Sidebar traces, detail webview, status bar |
 
 ## Why AgentLens vs Alternatives?
