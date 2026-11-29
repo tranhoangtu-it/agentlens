@@ -310,4 +310,23 @@ func TestHealthAlertsThresholdAndAgentsSort(t *testing.T) {
 	if len(parsed.Agents) != 3 || parsed.Agents[0].AgentName != "beta" {
 		t.Fatalf("expected beta first when sorted by cost, got %+v", parsed.Agents)
 	}
+
+	var badOnlyErr bytes.Buffer
+	if err := writeAgentsWithFilter(&badOnlyErr, false, "", 0, "traces", true, false); err == nil {
+		t.Fatal("expected error when --only-errors is used without --stats")
+	}
+
+	var onlyErrBuf bytes.Buffer
+	if err := writeAgentsWithFilter(&onlyErrBuf, true, "", 0, "errors", true, true); err != nil {
+		t.Fatalf("agents --stats --only-errors failed: %v", err)
+	}
+	var errParsed struct {
+		Agents []AgentStats `json:"agents"`
+	}
+	if err := json.Unmarshal(onlyErrBuf.Bytes(), &errParsed); err != nil {
+		t.Fatal(err)
+	}
+	if len(errParsed.Agents) != 1 || errParsed.Agents[0].AgentName != "beta" || errParsed.Agents[0].Errors != 1 {
+		t.Fatalf("expected only beta with errors=1, got %+v", errParsed.Agents)
+	}
 }

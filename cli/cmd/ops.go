@@ -140,11 +140,12 @@ func writeHealthWithOptions(w io.Writer, asJSON, exitCode bool) error {
 // ---- agents -----------------------------------------------------------------
 
 var (
-	agentsStats  bool
-	agentsSearch string
-	agentsLimit  int
-	agentsSort   string
-	agentsJSON   bool
+	agentsStats      bool
+	agentsSearch     string
+	agentsLimit      int
+	agentsSort       string
+	agentsOnlyErrors bool
+	agentsJSON       bool
 )
 
 var agentsCmd = &cobra.Command{
@@ -152,7 +153,7 @@ var agentsCmd = &cobra.Command{
 	Short: "List distinct registered agent names and optional rolled-up metrics",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writeAgentsSorted(os.Stdout, agentsStats, agentsSearch, agentsLimit, agentsSort, agentsJSON)
+		return writeAgentsWithFilter(os.Stdout, agentsStats, agentsSearch, agentsLimit, agentsSort, agentsOnlyErrors, agentsJSON)
 	},
 }
 
@@ -161,6 +162,7 @@ func init() {
 	agentsCmd.Flags().StringVarP(&agentsSearch, "search", "q", "", "Filter agent names by case-insensitive substring")
 	agentsCmd.Flags().IntVar(&agentsLimit, "limit", 0, "Maximum number of agents to display")
 	agentsCmd.Flags().StringVar(&agentsSort, "sort", "traces", "Sort agent stats by: traces, errors, cost, duration, name")
+	agentsCmd.Flags().BoolVar(&agentsOnlyErrors, "only-errors", false, "With --stats, include only agents with at least one error")
 	agentsCmd.Flags().BoolVar(&agentsJSON, "json", false, "Output raw JSON")
 }
 
@@ -186,6 +188,13 @@ func validateAgentsSort(raw string) (string, error) {
 }
 
 func writeAgentsSorted(w io.Writer, withStats bool, search string, limit int, sortBy string, asJSON bool) error {
+	return writeAgentsWithFilter(w, withStats, search, limit, sortBy, false, asJSON)
+}
+
+func writeAgentsWithFilter(w io.Writer, withStats bool, search string, limit int, sortBy string, onlyErrors bool, asJSON bool) error {
+	if onlyErrors && !withStats {
+		return errors.New("--only-errors requires --stats")
+	}
 	if limit < 0 {
 		return fmt.Errorf("--limit must be non-negative, got %d", limit)
 	}
@@ -263,6 +272,9 @@ func writeAgentsSorted(w io.Writer, withStats bool, search string, limit int, so
 	merged := make([]AgentStats, 0, len(byName))
 	for _, entry := range byName {
 		if wantSearch != "" && !strings.Contains(strings.ToLower(entry.AgentName), wantSearch) {
+			continue
+		}
+		if onlyErrors && entry.Errors == 0 {
 			continue
 		}
 		merged = append(merged, entry)
