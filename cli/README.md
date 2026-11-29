@@ -32,13 +32,16 @@ Configuration is stored in `~/.agentlens/config.json`.
 ```bash
 agentlens traces list
 agentlens traces list --status=error
-agentlens traces list --agent=my-agent --limit=50
-agentlens traces list --json
+agentlens traces list --agent=my-agent --query=planner --sort=total_cost_usd --order=desc --limit=50
+agentlens traces list --from=2026-11-01 --to=2026-11-30 --json
 ```
 
 Flags:
-- `--status` — filter by status (e.g. `error`, `success`)
+- `--status` — filter by status (e.g. `error`, `success`, `completed`)
 - `--agent` — filter by agent name
+- `-q`, `--query` — search substring in agent name
+- `--from` / `--to` — ISO date bounds on `created_at`
+- `--sort` / `--order` — sort field (`created_at`, `duration_ms`, `total_cost_usd`) & order (`asc`, `desc`)
 - `--limit` — max results (default: 20)
 - `--json` — raw JSON output
 

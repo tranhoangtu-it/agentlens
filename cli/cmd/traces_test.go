@@ -235,3 +235,49 @@ func TestTracesDiffFormattedAndJSON(t *testing.T) {
 		t.Fatalf("invalid json output: %v\n%s", err, jsonBuf.String())
 	}
 }
+
+func TestTracesListFiltersAndServerEnvelope(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/traces" {
+			t.Fatalf("unexpected path %q", r.URL.Path)
+		}
+		q := r.URL.Query()
+		if q.Get("q") != "planner" || q.Get("from_date") != "2026-11-01" || q.Get("sort") != "total_cost_usd" || q.Get("order") != "desc" {
+			t.Fatalf("unexpected query parameters: %s", r.URL.RawQuery)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"traces": [
+				{
+					"id": "tr-1",
+					"agent_name": "planner-bot",
+					"status": "completed",
+					"created_at": "2026-11-29T04:00:00Z",
+					"duration_ms": 820,
+					"total_cost_usd": 0.0135
+				}
+			],
+			"total": 4
+		}`))
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	var buf bytes.Buffer
+	err := writeTracesList(&buf, tracesListOptions{
+		Query:    "planner",
+		FromDate: "2026-11-01",
+		Sort:     "total_cost_usd",
+		Order:    "desc",
+		Limit:    10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	for _, want := range []string{"COST", "tr-1", "planner-bot", "820ms", "$0.0135", "Showing 1 of 4 trace(s)"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in traces list output:\n%s", want, out)
+		}
+	}
+}

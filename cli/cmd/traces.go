@@ -35,11 +35,28 @@ func init() {
 
 // ---- traces list ------------------------------------------------------------
 
+type tracesListOptions struct {
+	Status   string
+	Agent    string
+	Query    string
+	FromDate string
+	ToDate   string
+	Sort     string
+	Order    string
+	Limit    int
+	AsJSON   bool
+}
+
 var (
-	listStatus string
-	listAgent  string
-	listLimit  int
-	listJSON   bool
+	listStatus   string
+	listAgent    string
+	listQuery    string
+	listFromDate string
+	listToDate   string
+	listSort     string
+	listOrder    string
+	listLimit    int
+	listJSON     bool
 )
 
 var tracesListCmd = &cobra.Command{
@@ -50,26 +67,62 @@ var tracesListCmd = &cobra.Command{
 }
 
 func init() {
-	tracesListCmd.Flags().StringVar(&listStatus, "status", "", "Filter by status (e.g. error, success)")
+	tracesListCmd.Flags().StringVar(&listStatus, "status", "", "Filter by status (e.g. error, success, completed)")
 	tracesListCmd.Flags().StringVar(&listAgent, "agent", "", "Filter by agent name")
+	tracesListCmd.Flags().StringVarP(&listQuery, "query", "q", "", "Search substring in agent name")
+	tracesListCmd.Flags().StringVar(&listFromDate, "from", "", "ISO date lower bound on created_at")
+	tracesListCmd.Flags().StringVar(&listToDate, "to", "", "ISO date upper bound on created_at")
+	tracesListCmd.Flags().StringVar(&listSort, "sort", "", "Sort field (created_at, duration_ms, total_cost_usd)")
+	tracesListCmd.Flags().StringVar(&listOrder, "order", "", "Sort order (asc, desc)")
 	tracesListCmd.Flags().IntVar(&listLimit, "limit", 20, "Maximum number of traces to return")
 	tracesListCmd.Flags().BoolVar(&listJSON, "json", false, "Output raw JSON")
 }
 
 func runTracesList(cmd *cobra.Command, args []string) error {
+	return writeTracesList(os.Stdout, tracesListOptions{
+		Status:   listStatus,
+		Agent:    listAgent,
+		Query:    listQuery,
+		FromDate: listFromDate,
+		ToDate:   listToDate,
+		Sort:     listSort,
+		Order:    listOrder,
+		Limit:    listLimit,
+		AsJSON:   listJSON,
+	})
+}
+
+func writeTracesList(w io.Writer, opts tracesListOptions) error {
 	client, err := newClient()
 	if err != nil {
 		return err
 	}
 
 	params := url.Values{}
-	if listStatus != "" {
-		params.Set("status", listStatus)
+	if opts.Status != "" {
+		params.Set("status", opts.Status)
 	}
-	if listAgent != "" {
-		params.Set("agent_name", listAgent)
+	if opts.Agent != "" {
+		params.Set("agent_name", opts.Agent)
 	}
-	params.Set("limit", strconv.Itoa(listLimit))
+	if opts.Query != "" {
+		params.Set("q", opts.Query)
+	}
+	if opts.FromDate != "" {
+		params.Set("from_date", opts.FromDate)
+	}
+	if opts.ToDate != "" {
+		params.Set("to_date", opts.ToDate)
+	}
+	if opts.Sort != "" {
+		params.Set("sort", opts.Sort)
+	}
+	if opts.Order != "" {
+		params.Set("order", opts.Order)
+	}
+	if opts.Limit > 0 {
+		params.Set("limit", strconv.Itoa(opts.Limit))
+	}
 
 	resp, err := client.Get("/api/traces", params)
 	if err != nil {
@@ -82,42 +135,73 @@ func runTracesList(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("reading response: %w", err)
 	}
 
-	if listJSON {
+	out := &output.Writer{Out: w, Err: os.Stderr}
+	if opts.AsJSON {
 		var v interface{}
 		if err := json.Unmarshal(body, &v); err != nil {
-			fmt.Fprintln(os.Stdout, string(body))
+			fmt.Fprintln(w, string(body))
 			return nil
 		}
-		return output.Default.PrintJSON(v)
+		return out.PrintJSON(v)
 	}
 
-	// Parse as list of trace objects for table display.
+	// Parse raw slice OR server wrapper {traces:[...], total:N} OR {data:[...]}.
 	var traces []map[string]interface{}
+	var totalCount *int
 	if err := json.Unmarshal(body, &traces); err != nil {
-		// Server may wrap in {data:[...]}
 		var wrapper struct {
-			Data []map[string]interface{} `json:"data"`
+			Traces []map[string]interface{} `json:"traces"`
+			Data   []map[string]interface{} `json:"data"`
+			Total  *int                     `json:"total"`
 		}
 		if err2 := json.Unmarshal(body, &wrapper); err2 != nil {
-			fmt.Fprintln(os.Stdout, string(body))
+			fmt.Fprintln(w, string(body))
 			return nil
 		}
-		traces = wrapper.Data
+		if wrapper.Traces != nil {
+			traces = wrapper.Traces
+		} else {
+			traces = wrapper.Data
+		}
+		totalCount = wrapper.Total
 	}
 
-	headers := []string{"TRACE ID", "AGENT", "STATUS", "STARTED", "DURATION"}
+	if len(traces) == 0 {
+		fmt.Fprintln(w, "No traces found.")
+		return nil
+	}
+
+	headers := []string{"TRACE ID", "AGENT", "STATUS", "STARTED", "DURATION", "COST"}
 	rows := make([][]string, 0, len(traces))
 	for _, t := range traces {
+		tid := strVal(t, "trace_id")
+		if tid == "" {
+			tid = strVal(t, "id")
+		}
+		started := strVal(t, "started_at")
+		if started == "" {
+			started = strVal(t, "created_at")
+		}
+		dur := strVal(t, "duration_ms")
+		if dur != "" {
+			dur += "ms"
+		} else {
+			dur = "-"
+		}
 		rows = append(rows, []string{
-			strVal(t, "trace_id"),
+			tid,
 			output.Truncate(strVal(t, "agent_name"), 24),
 			strVal(t, "status"),
-			formatTime(strVal(t, "started_at")),
-			strVal(t, "duration_ms") + "ms",
+			formatTime(started),
+			dur,
+			traceCostVal(t),
 		})
 	}
 
-	output.Default.PrintTable(headers, rows)
+	out.PrintTable(headers, rows)
+	if totalCount != nil && *totalCount > len(traces) {
+		fmt.Fprintf(w, "\nShowing %d of %d trace(s)\n", len(traces), *totalCount)
+	}
 	return nil
 }
 
@@ -598,6 +682,15 @@ func spanCostVal(span map[string]interface{}) string {
 	}
 	if costMap, ok := span["cost"].(map[string]interface{}); ok {
 		if c, ok := costMap["usd"].(float64); ok {
+			return fmt.Sprintf("$%.4f", c)
+		}
+	}
+	return "-"
+}
+
+func traceCostVal(trace map[string]interface{}) string {
+	for _, key := range []string{"total_cost_usd", "cost_usd"} {
+		if c, ok := trace[key].(float64); ok {
 			return fmt.Sprintf("$%.4f", c)
 		}
 	}
