@@ -26,14 +26,16 @@ var replayCmd = &cobra.Command{
 var (
 	replayListSearch string
 	replayListLimit  int
+	replayListSort   string
 	replayListJSON   bool
 
 	replayShowJSON bool
 
-	replayCreateName  string
-	replayCreateMods  string
-	replayCreateNotes string
-	replayCreateJSON  bool
+	replayCreateName     string
+	replayCreateMods     string
+	replayCreateModsFile string
+	replayCreateNotes    string
+	replayCreateJSON     bool
 
 	replayDeleteJSON bool
 )
@@ -43,7 +45,7 @@ var replayListCmd = &cobra.Command{
 	Short: "List replay sessions for a trace",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writeReplayListWithOptions(os.Stdout, args[0], replayListSearch, replayListLimit, replayListJSON)
+		return writeReplayListWithSort(os.Stdout, args[0], replayListSearch, replayListLimit, replayListSort, replayListJSON)
 	},
 }
 
@@ -61,7 +63,7 @@ var replayCreateCmd = &cobra.Command{
 	Short: "Create a replay session with modified span inputs",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writeReplayCreate(os.Stdout, args[0], replayCreateName, replayCreateMods, replayCreateNotes, replayCreateJSON)
+		return writeReplayCreateWithFile(os.Stdout, args[0], replayCreateName, replayCreateMods, replayCreateModsFile, replayCreateNotes, replayCreateJSON)
 	},
 }
 
@@ -111,11 +113,13 @@ var settingsSetCmd = &cobra.Command{
 func init() {
 	replayListCmd.Flags().StringVarP(&replayListSearch, "search", "q", "", "Filter replay sessions by ID, name, or notes")
 	replayListCmd.Flags().IntVar(&replayListLimit, "limit", 0, "Maximum number of replay sessions to display")
-	replayListCmd.Flags().BoolVar(&replayListJSON, "json", false, "Output raw JSON")
+	replayListCmd.Flags().StringVar(&replayListSort, "sort", "created", "Sort replay sessions by field (created|name)")
+	replayListCmd.Flags().BoolVar(&replayListJSON, "json", false, "Output JSON (honors --search, --limit, and --sort)")
 	replayShowCmd.Flags().BoolVar(&replayShowJSON, "json", false, "Output raw JSON")
 
 	replayCreateCmd.Flags().StringVar(&replayCreateName, "name", "Untitled replay", "Replay session name")
 	replayCreateCmd.Flags().StringVar(&replayCreateMods, "modifications", "{}", "JSON object mapping span_id to modified fields")
+	replayCreateCmd.Flags().StringVar(&replayCreateModsFile, "modifications-file", "", "Path to JSON file containing span_id modifications")
 	replayCreateCmd.Flags().StringVar(&replayCreateNotes, "notes", "", "Optional notes for this replay session")
 	replayCreateCmd.Flags().BoolVar(&replayCreateJSON, "json", false, "Output raw JSON")
 
@@ -137,16 +141,35 @@ func init() {
 	settingsCmd.AddCommand(settingsSetCmd)
 }
 
+func validateReplaySort(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "created":
+		return "created", nil
+	case "name":
+		return "name", nil
+	default:
+		return "", fmt.Errorf("invalid --sort %q (must be created or name)", raw)
+	}
+}
+
 func writeReplayList(w io.Writer, traceID string, asJSON bool) error {
-	return writeReplayListWithOptions(w, traceID, "", 0, asJSON)
+	return writeReplayListWithSort(w, traceID, "", 0, "created", asJSON)
 }
 
 func writeReplayListWithOptions(w io.Writer, traceID, search string, limit int, asJSON bool) error {
+	return writeReplayListWithSort(w, traceID, search, limit, "created", asJSON)
+}
+
+func writeReplayListWithSort(w io.Writer, traceID, search string, limit int, sortBy string, asJSON bool) error {
 	if strings.TrimSpace(traceID) == "" {
 		return fmt.Errorf("trace-id must not be empty")
 	}
 	if limit < 0 {
 		return fmt.Errorf("--limit must be non-negative, got %d", limit)
+	}
+	normSort, err := validateReplaySort(sortBy)
+	if err != nil {
+		return err
 	}
 	params := url.Values{}
 	wantSearch := strings.ToLower(strings.TrimSpace(search))
@@ -161,7 +184,7 @@ func writeReplayListWithOptions(w io.Writer, traceID, search string, limit int, 
 	if err != nil {
 		return err
 	}
-	if asJSON {
+	if asJSON && wantSearch == "" && limit == 0 && normSort == "created" {
 		return printRawJSON(w, body)
 	}
 	var payload struct {
@@ -182,15 +205,37 @@ func writeReplayListWithOptions(w io.Writer, traceID, search string, limit int, 
 			}
 		}
 		sessions = append(sessions, s)
-		if limit > 0 && len(sessions) >= limit {
-			break
+	}
+	sort.SliceStable(sessions, func(i, j int) bool {
+		if normSort == "name" {
+			na := strings.ToLower(strVal(sessions[i], "name"))
+			nb := strings.ToLower(strVal(sessions[j], "name"))
+			if na != nb {
+				return na < nb
+			}
+			return strVal(sessions[i], "id") < strVal(sessions[j], "id")
 		}
+		ca := strVal(sessions[i], "created_at")
+		cb := strVal(sessions[j], "created_at")
+		if ca != cb {
+			return ca > cb
+		}
+		return strVal(sessions[i], "id") < strVal(sessions[j], "id")
+	})
+	if limit > 0 && len(sessions) > limit {
+		sessions = sessions[:limit]
+	}
+	out := &output.Writer{Out: w, Err: os.Stderr}
+	if asJSON {
+		return out.PrintJSON(map[string]interface{}{
+			"sessions": sessions,
+			"total":    len(sessions),
+		})
 	}
 	if len(sessions) == 0 {
 		fmt.Fprintln(w, "No replay sessions found for this trace.")
 		return nil
 	}
-	out := &output.Writer{Out: w, Err: os.Stderr}
 	rows := make([][]string, 0, len(sessions))
 	for _, s := range sessions {
 		rows = append(rows, []string{
@@ -241,6 +286,22 @@ func writeReplayShow(w io.Writer, sessionID string, asJSON bool) error {
 		}
 	}
 	return nil
+}
+
+func writeReplayCreateWithFile(w io.Writer, traceID, name, modificationsJSON, modificationsFile, notes string, asJSON bool) error {
+	effectiveMods := modificationsJSON
+	if strings.TrimSpace(modificationsFile) != "" {
+		trimmedInline := strings.TrimSpace(modificationsJSON)
+		if trimmedInline != "" && trimmedInline != "{}" {
+			return fmt.Errorf("use either --modifications or --modifications-file, not both")
+		}
+		raw, err := os.ReadFile(strings.TrimSpace(modificationsFile))
+		if err != nil {
+			return fmt.Errorf("read --modifications-file %q: %w", modificationsFile, err)
+		}
+		effectiveMods = string(raw)
+	}
+	return writeReplayCreate(w, traceID, name, effectiveMods, notes, asJSON)
 }
 
 func writeReplayCreate(w io.Writer, traceID, name, modificationsJSON, notes string, asJSON bool) error {

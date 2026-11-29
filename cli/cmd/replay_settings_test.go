@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -167,5 +169,70 @@ func TestConfigShowAndReplayListFilters(t *testing.T) {
 
 	if err := writeReplayListWithOptions(&bytes.Buffer{}, "tr-1", "", -1, false); err == nil {
 		t.Fatal("expected negative --limit error")
+	}
+}
+
+func TestReplayListSortJSONAndModificationsFile(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/traces/tr-1/replay-sessions":
+			_, _ = w.Write([]byte(`{"sessions":[{"id":"rs-2","trace_id":"tr-1","name":"Zeta run","notes":"alpha check","created_at":"2026-11-29T01:00:00Z"},{"id":"rs-1","trace_id":"tr-1","name":"Alpha run","notes":"alpha check","created_at":"2026-11-29T00:00:00Z"},{"id":"rs-3","trace_id":"tr-1","name":"Gamma other","notes":"skip","created_at":"2026-11-29T02:00:00Z"}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/replay-sessions":
+			var req struct {
+				Name          string                 `json:"name"`
+				Modifications map[string]interface{} `json:"modifications"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatal(err)
+			}
+			if req.Name != "FromFile" || req.Modifications["sp-9"] == nil {
+				t.Fatalf("unexpected POST payload: %+v", req)
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":"rs-9","trace_id":"tr-1","name":"FromFile","modifications":{"sp-9":{"temp":0}},"notes":"","created_at":"2026-11-29T03:00:00Z"}`))
+		default:
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	var filteredJSON bytes.Buffer
+	if err := writeReplayListWithSort(&filteredJSON, "tr-1", "alpha", 1, "name", true); err != nil {
+		t.Fatal(err)
+	}
+	var out struct {
+		Sessions []map[string]interface{} `json:"sessions"`
+		Total    int                      `json:"total"`
+	}
+	if err := json.Unmarshal(filteredJSON.Bytes(), &out); err != nil {
+		t.Fatalf("invalid filtered JSON: %v\n%s", err, filteredJSON.String())
+	}
+	if out.Total != 1 || len(out.Sessions) != 1 || out.Sessions[0]["id"] != "rs-1" {
+		t.Fatalf("expected rs-1 first after name sort + limit, got %+v", out)
+	}
+
+	if err := writeReplayListWithSort(&bytes.Buffer{}, "tr-1", "", 0, "bogus", false); err == nil {
+		t.Fatal("expected error for invalid --sort")
+	}
+
+	modsPath := filepath.Join(t.TempDir(), "mods.json")
+	if err := os.WriteFile(modsPath, []byte(`{"sp-9":{"temp":0}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var createBuf bytes.Buffer
+	if err := writeReplayCreateWithFile(&createBuf, "tr-1", "FromFile", "{}", modsPath, "", true); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(createBuf.String(), `"id": "rs-9"`) {
+		t.Fatalf("unexpected create response: %s", createBuf.String())
+	}
+
+	if err := writeReplayCreateWithFile(&bytes.Buffer{}, "tr-1", "Conflict", `{"sp-1":{}}`, modsPath, "", false); err == nil {
+		t.Fatal("expected conflict error when both --modifications and --modifications-file are set")
+	}
+	if err := writeReplayCreateWithFile(&bytes.Buffer{}, "tr-1", "Missing", "{}", filepath.Join(t.TempDir(), "nope.json"), "", false); err == nil {
+		t.Fatal("expected error when --modifications-file does not exist")
 	}
 }
