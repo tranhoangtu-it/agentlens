@@ -59,4 +59,20 @@ describe("calculateCost", () => {
     const cost = calculateCost("gpt-4o", 0, 0);
     expect(cost).toBe(0);
   });
+
+  it("prefers longest model prefix over shorter prefix", () => {
+    expect(calculateCost("gpt-4o-mini-2024-07-18", 1_000_000, 1_000_000)).toBe(0.75);
+    expect(calculateCost("gemini-2.5-flash-lite-preview", 1_000_000, 1_000_000)).toBe(0.5);
+  });
+
+  it("prices 2026 models (GPT-5, o4-mini, Claude 4.1/4.5, Gemini 2.5)", () => {
+    expect(calculateCost("o4-mini", 1_000_000, 1_000_000)).toBe(5.5);
+    expect(calculateCost("gpt-5", 1_000_000, 1_000_000)).toBe(11.25);
+    expect(calculateCost("gpt-5-mini", 1_000_000, 1_000_000)).toBe(2.25);
+    expect(calculateCost("gpt-5-nano", 1_000_000, 1_000_000)).toBe(0.45);
+    expect(calculateCost("claude-opus-4-1", 1_000_000, 1_000_000)).toBe(90);
+    expect(calculateCost("claude-sonnet-4-5", 1_000_000, 1_000_000)).toBe(18);
+    expect(calculateCost("gemini-2.5-pro", 1_000_000, 1_000_000)).toBe(11.25);
+    expect(calculateCost("gemini-2.5-flash", 1_000_000, 1_000_000)).toBe(2.8);
+  });
 });

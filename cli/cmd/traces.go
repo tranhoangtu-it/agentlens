@@ -28,6 +28,8 @@ func init() {
 	tracesCmd.AddCommand(tracesShowCmd)
 	tracesCmd.AddCommand(tracesTailCmd)
 	tracesCmd.AddCommand(tracesDiffCmd)
+	tracesCmd.AddCommand(tracesCriticalPathCmd)
+	tracesCmd.AddCommand(tracesExportCmd)
 }
 
 // ---- traces list ------------------------------------------------------------
@@ -302,6 +304,146 @@ func runTracesDiff(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 	return output.Default.PrintJSON(v)
+}
+
+// ---- traces critical-path ---------------------------------------------------
+
+var criticalPathJSON bool
+
+var tracesCriticalPathCmd = &cobra.Command{
+	Use:   "critical-path <trace-id>",
+	Short: "Show critical-path latency and bottleneck spans for a trace",
+	Args:  cobra.ExactArgs(1),
+	RunE:  runTracesCriticalPath,
+}
+
+func init() {
+	tracesCriticalPathCmd.Flags().BoolVar(&criticalPathJSON, "json", false, "Output raw JSON")
+}
+
+func runTracesCriticalPath(cmd *cobra.Command, args []string) error {
+	return writeCriticalPath(os.Stdout, args[0], criticalPathJSON)
+}
+
+func writeCriticalPath(w io.Writer, traceID string, asJSON bool) error {
+	if traceID == "" {
+		return fmt.Errorf("trace-id must not be empty")
+	}
+	client, err := newClient()
+	if err != nil {
+		return err
+	}
+	resp, err := client.Get("/api/traces/"+url.PathEscape(traceID)+"/critical-path", nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("reading response: %w", err)
+	}
+
+	out := &output.Writer{Out: w, Err: os.Stderr}
+	if asJSON {
+		var v interface{}
+		if err := json.Unmarshal(body, &v); err != nil {
+			fmt.Fprintln(w, string(body))
+			return nil
+		}
+		return out.PrintJSON(v)
+	}
+
+	var report struct {
+		TotalDurationMs float64                  `json:"total_duration_ms"`
+		TotalCostUSD    float64                  `json:"total_cost_usd"`
+		CriticalPath    []map[string]interface{} `json:"critical_path"`
+	}
+	if err := json.Unmarshal(body, &report); err != nil {
+		fmt.Fprintln(w, string(body))
+		return nil
+	}
+
+	fmt.Fprintf(w, "Trace ID       : %s\n", traceID)
+	fmt.Fprintf(w, "Total Duration : %.0fms\n", report.TotalDurationMs)
+	fmt.Fprintf(w, "Total Cost     : $%.6f\n\n", report.TotalCostUSD)
+
+	if len(report.CriticalPath) == 0 {
+		fmt.Fprintln(w, "No critical-path spans recorded.")
+		return nil
+	}
+
+	headers := []string{"SPAN ID", "NAME", "TYPE", "SELF (ms)", "% TRACE", "COST"}
+	rows := make([][]string, 0, len(report.CriticalPath))
+	for _, s := range report.CriticalPath {
+		rows = append(rows, []string{
+			strVal(s, "span_id"),
+			output.Truncate(strVal(s, "name"), 30),
+			strVal(s, "type"),
+			strVal(s, "self_ms"),
+			strVal(s, "pct_of_trace") + "%",
+			"$" + strVal(s, "cost_usd"),
+		})
+	}
+	out.PrintTable(headers, rows)
+	return nil
+}
+
+// ---- traces export ----------------------------------------------------------
+
+var exportOutputPath string
+
+var tracesExportCmd = &cobra.Command{
+	Use:   "export <trace-id>",
+	Short: "Export a trace in OpenTelemetry OTLP/JSON format",
+	Args:  cobra.ExactArgs(1),
+	RunE:  runTracesExport,
+}
+
+func init() {
+	tracesExportCmd.Flags().StringVarP(&exportOutputPath, "output", "o", "", "Write OTLP JSON output to file")
+}
+
+func runTracesExport(cmd *cobra.Command, args []string) error {
+	return writeTraceExport(os.Stdout, args[0], exportOutputPath)
+}
+
+func writeTraceExport(w io.Writer, traceID, outPath string) error {
+	if traceID == "" {
+		return fmt.Errorf("trace-id must not be empty")
+	}
+	client, err := newClient()
+	if err != nil {
+		return err
+	}
+	resp, err := client.Get("/api/traces/"+url.PathEscape(traceID)+"/export/otlp", nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("reading response: %w", err)
+	}
+
+	formatted := body
+	var v interface{}
+	if err := json.Unmarshal(body, &v); err == nil {
+		if pretty, err := json.MarshalIndent(v, "", "  "); err == nil {
+			formatted = append(pretty, '\n')
+		}
+	}
+
+	if outPath != "" {
+		if err := os.WriteFile(outPath, formatted, 0o600); err != nil {
+			return fmt.Errorf("writing %s: %w", outPath, err)
+		}
+		fmt.Fprintf(w, "Exported OTLP trace to %s\n", outPath)
+		return nil
+	}
+	_, err = w.Write(formatted)
+	return err
 }
 
 // ---- helpers ----------------------------------------------------------------

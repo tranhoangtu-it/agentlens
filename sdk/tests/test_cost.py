@@ -105,3 +105,22 @@ class TestCalculateCost:
         # Just verify they're all in the model list
         assert "gpt-4o" in MODEL_PRICES
         assert "claude-3-5-sonnet" in MODEL_PRICES
+
+    def test_longest_prefix_wins_over_shorter_family(self):
+        """Dated snapshots match gpt-4o-mini / gemini-2.5-flash-lite, not shorter prefixes."""
+        cost_mini = calculate_cost("gpt-4o-mini-2024-07-18", 1_000_000, 1_000_000)
+        assert cost_mini == pytest.approx(0.75)
+
+        cost_lite = calculate_cost("gemini-2.5-flash-lite-preview", 1_000_000, 1_000_000)
+        assert cost_lite == pytest.approx(0.50)
+
+    def test_2026_models_priced(self):
+        """Newer OpenAI, Anthropic, and Gemini 2.5 models calculate expected costs."""
+        assert calculate_cost("o4-mini", 1_000_000, 1_000_000) == pytest.approx(5.50)
+        assert calculate_cost("gpt-5", 1_000_000, 1_000_000) == pytest.approx(11.25)
+        assert calculate_cost("gpt-5-mini", 1_000_000, 1_000_000) == pytest.approx(2.25)
+        assert calculate_cost("gpt-5-nano", 1_000_000, 1_000_000) == pytest.approx(0.45)
+        assert calculate_cost("claude-opus-4-1", 1_000_000, 1_000_000) == pytest.approx(90.0)
+        assert calculate_cost("claude-sonnet-4-5", 1_000_000, 1_000_000) == pytest.approx(18.0)
+        assert calculate_cost("gemini-2.5-pro", 1_000_000, 1_000_000) == pytest.approx(11.25)
+        assert calculate_cost("gemini-2.5-flash", 1_000_000, 1_000_000) == pytest.approx(2.80)
