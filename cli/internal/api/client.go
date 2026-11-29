@@ -55,14 +55,23 @@ func (c *Client) Get(path string, params url.Values) (*http.Response, error) {
 
 // Post performs an authenticated POST request, serialising body as JSON.
 func (c *Client) Post(path string, body interface{}) (*http.Response, error) {
+	return c.doJSON(http.MethodPost, path, body)
+}
+
+// Put performs an authenticated PUT request, serialising body as JSON.
+func (c *Client) Put(path string, body interface{}) (*http.Response, error) {
+	return c.doJSON(http.MethodPut, path, body)
+}
+
+func (c *Client) doJSON(method, path string, body interface{}) (*http.Response, error) {
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(body); err != nil {
 		return nil, fmt.Errorf("encoding request body: %w", err)
 	}
 
-	req, err := http.NewRequest(http.MethodPost, c.BaseURL+path, &buf)
+	req, err := http.NewRequest(method, c.BaseURL+path, &buf)
 	if err != nil {
-		return nil, fmt.Errorf("building POST request: %w", err)
+		return nil, fmt.Errorf("building %s request: %w", method, err)
 	}
 
 	req.Header.Set("Content-Type", "application/json")
@@ -70,7 +79,7 @@ func (c *Client) Post(path string, body interface{}) (*http.Response, error) {
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("POST %s: %w", path, err)
+		return nil, fmt.Errorf("%s %s: %w", method, path, err)
 	}
 
 	if err := checkStatus(resp); err != nil {

@@ -1,0 +1,131 @@
+package cmd
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestReplayCommands(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-API-Key") != "test-key" {
+			t.Fatalf("missing X-API-Key")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/traces/tr-1/replay-sessions":
+			_, _ = w.Write([]byte(`{"sessions":[{"id":"rs-1","trace_id":"tr-1","name":"Try warmer prompt","created_at":"2026-11-29T00:00:00Z"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/replay-sessions/rs-1":
+			_, _ = w.Write([]byte(`{"id":"rs-1","trace_id":"tr-1","name":"Try warmer prompt","modifications":{"sp-1":{"input":"override"}},"notes":"check latency","created_at":"2026-11-29T00:00:00Z"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/replay-sessions":
+			var req struct {
+				TraceID       string                 `json:"trace_id"`
+				Name          string                 `json:"name"`
+				Modifications map[string]interface{} `json:"modifications"`
+				Notes         string                 `json:"notes"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatal(err)
+			}
+			if req.TraceID != "tr-1" || req.Name != "What-if" || req.Modifications["sp-1"] == nil {
+				t.Fatalf("unexpected POST body: %+v", req)
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":"rs-2","trace_id":"tr-1","name":"What-if","modifications":{"sp-1":{"input":"new"}},"notes":"ci","created_at":"2026-11-29T01:00:00Z"}`))
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/replay-sessions/rs-1":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	var listBuf bytes.Buffer
+	if err := writeReplayList(&listBuf, "tr-1", false); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(listBuf.String(), "rs-1") || !strings.Contains(listBuf.String(), "Try warmer prompt") {
+		t.Fatalf("unexpected replay list output:\n%s", listBuf.String())
+	}
+
+	var showBuf bytes.Buffer
+	if err := writeReplayShow(&showBuf, "rs-1", false); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"rs-1", "check latency", "sp-1 ->"} {
+		if !strings.Contains(showBuf.String(), want) {
+			t.Fatalf("replay show output missing %q:\n%s", want, showBuf.String())
+		}
+	}
+
+	var createBuf bytes.Buffer
+	if err := writeReplayCreate(&createBuf, "tr-1", "What-if", `{"sp-1":{"input":"new"}}`, "ci", false); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(createBuf.String(), "rs-2") {
+		t.Fatalf("unexpected replay create output:\n%s", createBuf.String())
+	}
+
+	if err := writeReplayCreate(&bytes.Buffer{}, "tr-1", "Bad", `{bad json`, "", false); err == nil {
+		t.Fatal("expected invalid modifications JSON error")
+	}
+
+	var delBuf bytes.Buffer
+	if err := writeReplayDelete(&delBuf, "rs-1", true); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(delBuf.String(), `"deleted": "rs-1"`) {
+		t.Fatalf("unexpected replay delete JSON:\n%s", delBuf.String())
+	}
+}
+
+func TestSettingsCommands(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/settings":
+			_, _ = w.Write([]byte(`{"llm_provider":"openai","llm_api_key_set":false,"llm_model":"gpt-4o-mini"}`))
+		case r.Method == http.MethodPut && r.URL.Path == "/api/settings":
+			var req map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatal(err)
+			}
+			if req["llm_provider"] != "anthropic" || req["llm_model"] != "claude-sonnet-4-5" || req["llm_api_key"] != "sk-ant-test" {
+				t.Fatalf("unexpected PUT body: %+v", req)
+			}
+			_, _ = w.Write([]byte(`{"llm_provider":"anthropic","llm_api_key_set":true,"llm_model":"claude-sonnet-4-5"}`))
+		default:
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	var showBuf bytes.Buffer
+	if err := writeSettingsShow(&showBuf, false); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(showBuf.String(), "gpt-4o-mini") || !strings.Contains(showBuf.String(), "false") {
+		t.Fatalf("unexpected settings show output:\n%s", showBuf.String())
+	}
+
+	var setBuf bytes.Buffer
+	if err := writeSettingsSet(&setBuf, "anthropic", "claude-sonnet-4-5", "sk-ant-test", true); err != nil {
+		t.Fatal(err)
+	}
+	var parsed map[string]interface{}
+	if err := json.Unmarshal(setBuf.Bytes(), &parsed); err != nil {
+		t.Fatalf("invalid settings JSON: %v", err)
+	}
+	if parsed["llm_provider"] != "anthropic" || parsed["llm_api_key_set"] != true {
+		t.Fatalf("unexpected settings response: %+v", parsed)
+	}
+
+	if err := writeSettingsSet(&bytes.Buffer{}, "invalid", "m", "", false); err == nil {
+		t.Fatal("expected invalid provider error")
+	}
+}

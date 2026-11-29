@@ -101,6 +101,18 @@ agentlens prompts show <prompt-id> [--version=2] [--json]
 agentlens prompts diff <prompt-id> --v1 1 --v2 2 [--json]
 ```
 
+### Replay Sandbox Sessions & LLM Settings
+
+```bash
+agentlens replay list <trace-id> [--json]
+agentlens replay show <session-id> [--json]
+agentlens replay create <trace-id> --name "test run" --modifications '{"sp-1":{"input":"new prompt"}}' [--json]
+agentlens replay delete <session-id> [--json]
+
+agentlens settings show [--json]
+agentlens settings set --provider anthropic --model claude-sonnet-4-5 [--api-key sk-ant-...] [--json]
+```
+
 ### Push a trace
 
 ```bash

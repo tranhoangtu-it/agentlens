@@ -25,6 +25,8 @@ func doJSONRequest(method, path string, params url.Values, body interface{}) ([]
 		resp, err = client.Get(path, params)
 	case http.MethodPost:
 		resp, err = client.Post(path, body)
+	case http.MethodPut:
+		resp, err = client.Put(path, body)
 	case http.MethodPatch:
 		resp, err = client.Patch(path, body)
 	case http.MethodDelete:

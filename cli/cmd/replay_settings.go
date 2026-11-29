@@ -1,0 +1,307 @@
+// replay_settings.go — replay sandbox sessions and LLM settings subcommands
+package cmd
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"sort"
+	"strings"
+
+	"github.com/spf13/cobra"
+	"github.com/tranhoangtu-it/agentlens/cli/internal/output"
+)
+
+// ---- replay -----------------------------------------------------------------
+
+var replayCmd = &cobra.Command{
+	Use:   "replay",
+	Short: "Manage replay sandbox sessions for agent traces",
+}
+
+var (
+	replayListJSON bool
+
+	replayShowJSON bool
+
+	replayCreateName  string
+	replayCreateMods  string
+	replayCreateNotes string
+	replayCreateJSON  bool
+
+	replayDeleteJSON bool
+)
+
+var replayListCmd = &cobra.Command{
+	Use:   "list <trace-id>",
+	Short: "List replay sessions for a trace",
+	Args:  cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return writeReplayList(os.Stdout, args[0], replayListJSON)
+	},
+}
+
+var replayShowCmd = &cobra.Command{
+	Use:   "show <session-id>",
+	Short: "Inspect a replay session",
+	Args:  cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return writeReplayShow(os.Stdout, args[0], replayShowJSON)
+	},
+}
+
+var replayCreateCmd = &cobra.Command{
+	Use:   "create <trace-id>",
+	Short: "Create a replay session with modified span inputs",
+	Args:  cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return writeReplayCreate(os.Stdout, args[0], replayCreateName, replayCreateMods, replayCreateNotes, replayCreateJSON)
+	},
+}
+
+var replayDeleteCmd = &cobra.Command{
+	Use:   "delete <session-id>",
+	Short: "Delete a replay session",
+	Args:  cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return writeReplayDelete(os.Stdout, args[0], replayDeleteJSON)
+	},
+}
+
+// ---- settings ---------------------------------------------------------------
+
+var settingsCmd = &cobra.Command{
+	Use:   "settings",
+	Short: "Inspect or update AgentLens LLM evaluation/autopsy settings",
+}
+
+var (
+	settingsShowJSON bool
+
+	settingsProvider string
+	settingsModel    string
+	settingsAPIKey   string
+	settingsSetJSON  bool
+)
+
+var settingsShowCmd = &cobra.Command{
+	Use:   "show",
+	Short: "Show current LLM provider settings",
+	Args:  cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return writeSettingsShow(os.Stdout, settingsShowJSON)
+	},
+}
+
+var settingsSetCmd = &cobra.Command{
+	Use:   "set",
+	Short: "Update LLM provider settings",
+	Args:  cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return writeSettingsSet(os.Stdout, settingsProvider, settingsModel, settingsAPIKey, settingsSetJSON)
+	},
+}
+
+func init() {
+	replayListCmd.Flags().BoolVar(&replayListJSON, "json", false, "Output raw JSON")
+	replayShowCmd.Flags().BoolVar(&replayShowJSON, "json", false, "Output raw JSON")
+
+	replayCreateCmd.Flags().StringVar(&replayCreateName, "name", "Untitled replay", "Replay session name")
+	replayCreateCmd.Flags().StringVar(&replayCreateMods, "modifications", "{}", "JSON object mapping span_id to modified fields")
+	replayCreateCmd.Flags().StringVar(&replayCreateNotes, "notes", "", "Optional notes for this replay session")
+	replayCreateCmd.Flags().BoolVar(&replayCreateJSON, "json", false, "Output raw JSON")
+
+	replayDeleteCmd.Flags().BoolVar(&replayDeleteJSON, "json", false, "Output JSON status")
+
+	replayCmd.AddCommand(replayListCmd)
+	replayCmd.AddCommand(replayShowCmd)
+	replayCmd.AddCommand(replayCreateCmd)
+	replayCmd.AddCommand(replayDeleteCmd)
+
+	settingsShowCmd.Flags().BoolVar(&settingsShowJSON, "json", false, "Output raw JSON")
+
+	settingsSetCmd.Flags().StringVar(&settingsProvider, "provider", "openai", "LLM provider (openai|anthropic|gemini)")
+	settingsSetCmd.Flags().StringVar(&settingsModel, "model", "gpt-4o-mini", "LLM model ID")
+	settingsSetCmd.Flags().StringVar(&settingsAPIKey, "api-key", "", "Optional plaintext API key (encrypted server-side)")
+	settingsSetCmd.Flags().BoolVar(&settingsSetJSON, "json", false, "Output raw JSON")
+
+	settingsCmd.AddCommand(settingsShowCmd)
+	settingsCmd.AddCommand(settingsSetCmd)
+}
+
+func writeReplayList(w io.Writer, traceID string, asJSON bool) error {
+	if strings.TrimSpace(traceID) == "" {
+		return fmt.Errorf("trace-id must not be empty")
+	}
+	path := "/api/traces/" + url.PathEscape(traceID) + "/replay-sessions"
+	body, err := doJSONRequest(http.MethodGet, path, nil, nil)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return printRawJSON(w, body)
+	}
+	var payload struct {
+		Sessions []map[string]interface{} `json:"sessions"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		fmt.Fprintln(w, string(body))
+		return nil
+	}
+	if len(payload.Sessions) == 0 {
+		fmt.Fprintln(w, "No replay sessions found for this trace.")
+		return nil
+	}
+	out := &output.Writer{Out: w, Err: os.Stderr}
+	rows := make([][]string, 0, len(payload.Sessions))
+	for _, s := range payload.Sessions {
+		rows = append(rows, []string{
+			strVal(s, "id"),
+			output.Truncate(strVal(s, "name"), 36),
+			strVal(s, "trace_id"),
+			formatTime(strVal(s, "created_at")),
+		})
+	}
+	out.PrintTable([]string{"SESSION ID", "NAME", "TRACE", "CREATED"}, rows)
+	return nil
+}
+
+func writeReplayShow(w io.Writer, sessionID string, asJSON bool) error {
+	if strings.TrimSpace(sessionID) == "" {
+		return fmt.Errorf("session-id must not be empty")
+	}
+	path := "/api/replay-sessions/" + url.PathEscape(sessionID)
+	body, err := doJSONRequest(http.MethodGet, path, nil, nil)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return printRawJSON(w, body)
+	}
+	var payload map[string]interface{}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		fmt.Fprintln(w, string(body))
+		return nil
+	}
+	fmt.Fprintf(w, "ID       : %s\n", strVal(payload, "id"))
+	fmt.Fprintf(w, "Trace    : %s\n", strVal(payload, "trace_id"))
+	fmt.Fprintf(w, "Name     : %s\n", strVal(payload, "name"))
+	fmt.Fprintf(w, "Created  : %s\n", formatTime(strVal(payload, "created_at")))
+	if notes := strVal(payload, "notes"); notes != "" {
+		fmt.Fprintf(w, "Notes    : %s\n", notes)
+	}
+	if mods, ok := payload["modifications"].(map[string]interface{}); ok && len(mods) > 0 {
+		keys := make([]string, 0, len(mods))
+		for k := range mods {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		fmt.Fprintln(w, "Modifications:")
+		for _, k := range keys {
+			raw, _ := json.Marshal(mods[k])
+			fmt.Fprintf(w, "  %s -> %s\n", k, string(raw))
+		}
+	}
+	return nil
+}
+
+func writeReplayCreate(w io.Writer, traceID, name, modificationsJSON, notes string, asJSON bool) error {
+	if strings.TrimSpace(traceID) == "" {
+		return fmt.Errorf("trace-id must not be empty")
+	}
+	mods := map[string]interface{}{}
+	if strings.TrimSpace(modificationsJSON) != "" {
+		if err := json.Unmarshal([]byte(modificationsJSON), &mods); err != nil || mods == nil {
+			return fmt.Errorf("--modifications must be a JSON object: %w", err)
+		}
+	}
+	reqBody := map[string]interface{}{
+		"trace_id":      traceID,
+		"name":          name,
+		"modifications": mods,
+		"notes":         notes,
+	}
+	body, err := doJSONRequest(http.MethodPost, "/api/replay-sessions", nil, reqBody)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return printRawJSON(w, body)
+	}
+	var payload map[string]interface{}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		fmt.Fprintln(w, string(body))
+		return nil
+	}
+	fmt.Fprintf(w, "Created replay session %s for trace %s (%s)\n",
+		strVal(payload, "id"), strVal(payload, "trace_id"), strVal(payload, "name"))
+	return nil
+}
+
+func writeReplayDelete(w io.Writer, sessionID string, asJSON bool) error {
+	if strings.TrimSpace(sessionID) == "" {
+		return fmt.Errorf("session-id must not be empty")
+	}
+	path := "/api/replay-sessions/" + url.PathEscape(sessionID)
+	if _, err := doJSONRequest(http.MethodDelete, path, nil, nil); err != nil {
+		return err
+	}
+	if asJSON {
+		out := &output.Writer{Out: w, Err: os.Stderr}
+		return out.PrintJSON(map[string]interface{}{"deleted": sessionID})
+	}
+	fmt.Fprintf(w, "Deleted replay session %s\n", sessionID)
+	return nil
+}
+
+func writeSettingsShow(w io.Writer, asJSON bool) error {
+	body, err := doJSONRequest(http.MethodGet, "/api/settings", nil, nil)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return printRawJSON(w, body)
+	}
+	return printSettingsSummary(w, body)
+}
+
+func writeSettingsSet(w io.Writer, provider, model, apiKey string, asJSON bool) error {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "openai", "anthropic", "gemini":
+	default:
+		return fmt.Errorf("invalid --provider %q (must be openai, anthropic, or gemini)", provider)
+	}
+	if strings.TrimSpace(model) == "" {
+		return fmt.Errorf("--model must not be empty")
+	}
+	reqBody := map[string]interface{}{
+		"llm_provider": strings.ToLower(strings.TrimSpace(provider)),
+		"llm_model":    strings.TrimSpace(model),
+	}
+	if strings.TrimSpace(apiKey) != "" {
+		reqBody["llm_api_key"] = apiKey
+	}
+	body, err := doJSONRequest(http.MethodPut, "/api/settings", nil, reqBody)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return printRawJSON(w, body)
+	}
+	return printSettingsSummary(w, body)
+}
+
+func printSettingsSummary(w io.Writer, body []byte) error {
+	var payload map[string]interface{}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		fmt.Fprintln(w, string(body))
+		return nil
+	}
+	fmt.Fprintf(w, "Provider   : %s\n", strVal(payload, "llm_provider"))
+	fmt.Fprintf(w, "Model      : %s\n", strVal(payload, "llm_model"))
+	fmt.Fprintf(w, "API Key Set: %s\n", strVal(payload, "llm_api_key_set"))
+	return nil
+}
