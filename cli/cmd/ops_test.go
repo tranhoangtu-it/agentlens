@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -378,5 +379,48 @@ func TestAlertsListExitCodeAndRulesLimit(t *testing.T) {
 	}
 	if rulesParsed.Total != 1 || len(rulesParsed.Rules) != 1 || rulesParsed.Rules[0]["id"] != "r1" {
 		t.Fatalf("unexpected rules --limit 1 payload: %+v", rulesParsed)
+	}
+}
+
+func TestAutopsyFailOnSeverityGate(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/api/traces/tr-gate/autopsy" {
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"severity":"high","root_cause":"timeout","summary":"Upstream call hung","suggested_fix":"Add deadline","llm_model":"gpt-4o","llm_provider":"openai"}`))
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	var invalidBuf bytes.Buffer
+	if err := writeAutopsyWithOptions(&invalidBuf, "tr-gate", false, false, "", "", false, "bogus"); err == nil {
+		t.Fatal("expected error for invalid --fail-on severity")
+	}
+
+	var passBuf bytes.Buffer
+	if err := writeAutopsyWithOptions(&passBuf, "tr-gate", false, false, "", "", false, "critical"); err != nil {
+		t.Fatalf("expected high severity below critical threshold to pass: %v", err)
+	}
+	if !strings.Contains(passBuf.String(), "Severity      : high") {
+		t.Fatalf("unexpected human output:\n%s", passBuf.String())
+	}
+
+	var failHuman bytes.Buffer
+	err := writeAutopsyWithOptions(&failHuman, "tr-gate", true, false, "openai", "gpt-4o", false, "MEDIUM")
+	if !errors.Is(err, errAutopsySeverityExceeded) {
+		t.Fatalf("expected errAutopsySeverityExceeded in human mode, got %v", err)
+	}
+	if !strings.Contains(failHuman.String(), "Root Cause    : timeout") {
+		t.Fatalf("expected autopsy report printed before error:\n%s", failHuman.String())
+	}
+
+	var failJSON bytes.Buffer
+	err = writeAutopsyWithOptions(&failJSON, "tr-gate", false, false, "", "", true, "high")
+	if !errors.Is(err, errAutopsySeverityExceeded) {
+		t.Fatalf("expected errAutopsySeverityExceeded in json mode, got %v", err)
+	}
+	if !strings.Contains(failJSON.String(), `"severity": "high"`) {
+		t.Fatalf("expected JSON printed before error:\n%s", failJSON.String())
 	}
 }

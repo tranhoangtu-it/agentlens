@@ -89,7 +89,7 @@ agentlens alerts list [--agent=my-agent] [--unresolved] [--json]
 agentlens alerts rules [--json]
 agentlens alerts summary [--json]
 agentlens alerts resolve <alert-id> [--json]
-agentlens autopsy <trace-id> [--run --provider openai --model o4-mini | --delete] [--json]
+agentlens autopsy <trace-id> [--run --provider openai --model o4-mini | --delete] [--fail-on critical|high|medium|low] [--json]
 ```
 
 ### LLM-as-Judge Evals & Prompt Versioning

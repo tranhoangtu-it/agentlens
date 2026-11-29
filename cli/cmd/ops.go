@@ -21,6 +21,7 @@ var (
 	errServerUnhealthy          = errors.New("agentlens server is unhealthy")
 	errUnresolvedAlertsExceeded = errors.New("unresolved alerts exceeded threshold")
 	errTriggeredAlertsFound     = errors.New("matching alerts found")
+	errAutopsySeverityExceeded  = errors.New("autopsy severity threshold exceeded")
 )
 
 func doJSONRequest(method, path string, params url.Values, body interface{}) ([]byte, error) {
@@ -655,6 +656,7 @@ var (
 	autopsyModel    string
 	autopsyDelete   bool
 	autopsyJSON     bool
+	autopsyFailOn   string
 )
 
 var autopsyCmd = &cobra.Command{
@@ -662,7 +664,7 @@ var autopsyCmd = &cobra.Command{
 	Short: "Fetch, run, or clear AI failure autopsy for a trace",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writeAutopsy(os.Stdout, args[0], autopsyRun, autopsyDelete, autopsyProvider, autopsyModel, autopsyJSON)
+		return writeAutopsyWithOptions(os.Stdout, args[0], autopsyRun, autopsyDelete, autopsyProvider, autopsyModel, autopsyJSON, autopsyFailOn)
 	},
 }
 
@@ -672,14 +674,46 @@ func init() {
 	autopsyCmd.Flags().StringVar(&autopsyModel, "model", "", "LLM model override for --run")
 	autopsyCmd.Flags().BoolVar(&autopsyDelete, "delete", false, "Delete cached autopsy (DELETE)")
 	autopsyCmd.Flags().BoolVar(&autopsyJSON, "json", false, "Output raw JSON")
+	autopsyCmd.Flags().StringVar(&autopsyFailOn, "fail-on", "", "Exit non-zero if autopsy severity >= threshold (critical|high|medium|low)")
+}
+
+func autopsySeverityRank(severity string) (int, bool) {
+	switch strings.ToLower(strings.TrimSpace(severity)) {
+	case "low":
+		return 1, true
+	case "medium":
+		return 2, true
+	case "high":
+		return 3, true
+	case "critical":
+		return 4, true
+	default:
+		return 0, false
+	}
 }
 
 func writeAutopsy(w io.Writer, traceID string, run, del bool, provider, model string, asJSON bool) error {
+	return writeAutopsyWithOptions(w, traceID, run, del, provider, model, asJSON, "")
+}
+
+func writeAutopsyWithOptions(w io.Writer, traceID string, run, del bool, provider, model string, asJSON bool, failOn string) error {
 	if traceID == "" {
 		return fmt.Errorf("trace-id must not be empty")
 	}
 	if run && del {
 		return fmt.Errorf("--run and --delete cannot be combined")
+	}
+	failRank := 0
+	failNorm := strings.ToLower(strings.TrimSpace(failOn))
+	if failNorm != "" {
+		if del {
+			return fmt.Errorf("--fail-on and --delete cannot be combined")
+		}
+		var ok bool
+		failRank, ok = autopsySeverityRank(failNorm)
+		if !ok {
+			return fmt.Errorf("invalid --fail-on %q (expected critical, high, medium, or low)", failOn)
+		}
 	}
 	path := "/api/traces/" + url.PathEscape(traceID) + "/autopsy"
 	if del {
@@ -712,20 +746,33 @@ func writeAutopsy(w io.Writer, traceID string, run, del bool, provider, model st
 	if err != nil {
 		return err
 	}
-	if asJSON {
-		return printRawJSON(w, body)
-	}
 
 	var payload map[string]interface{}
-	if err := json.Unmarshal(body, &payload); err != nil {
+	unmarshalErr := json.Unmarshal(body, &payload)
+
+	if asJSON {
+		if err := printRawJSON(w, body); err != nil {
+			return err
+		}
+	} else if unmarshalErr != nil {
 		fmt.Fprintln(w, string(body))
-		return nil
+		if failRank == 0 {
+			return nil
+		}
+	} else {
+		fmt.Fprintf(w, "Trace ID      : %s\n", traceID)
+		fmt.Fprintf(w, "Severity      : %s\n", strVal(payload, "severity"))
+		fmt.Fprintf(w, "Root Cause    : %s\n", strVal(payload, "root_cause"))
+		fmt.Fprintf(w, "Summary       : %s\n", strVal(payload, "summary"))
+		fmt.Fprintf(w, "Suggested Fix : %s\n", strVal(payload, "suggested_fix"))
+		fmt.Fprintf(w, "Model         : %s (%s)\n", strVal(payload, "llm_model"), strVal(payload, "llm_provider"))
 	}
-	fmt.Fprintf(w, "Trace ID      : %s\n", traceID)
-	fmt.Fprintf(w, "Severity      : %s\n", strVal(payload, "severity"))
-	fmt.Fprintf(w, "Root Cause    : %s\n", strVal(payload, "root_cause"))
-	fmt.Fprintf(w, "Summary       : %s\n", strVal(payload, "summary"))
-	fmt.Fprintf(w, "Suggested Fix : %s\n", strVal(payload, "suggested_fix"))
-	fmt.Fprintf(w, "Model         : %s (%s)\n", strVal(payload, "llm_model"), strVal(payload, "llm_provider"))
+
+	if failRank > 0 && unmarshalErr == nil {
+		sev := strVal(payload, "severity")
+		if gotRank, ok := autopsySeverityRank(sev); ok && gotRank >= failRank {
+			return fmt.Errorf("%w: autopsy severity %q meets or exceeds --fail-on %q", errAutopsySeverityExceeded, sev, failNorm)
+		}
+	}
 	return nil
 }
