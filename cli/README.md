@@ -88,6 +88,19 @@ agentlens alerts resolve <alert-id> [--json]
 agentlens autopsy <trace-id> [--run --provider openai --model o4-mini | --delete] [--json]
 ```
 
+### LLM-as-Judge Evals & Prompt Versioning
+
+```bash
+agentlens eval criteria [--agent=my-agent] [--json]
+agentlens eval runs [--criteria=cr-1] [--trace=tr-1] [--limit=50] [--json]
+agentlens eval scores [--criteria=cr-1] [--json]
+agentlens eval run <trace-id>... --criteria cr-1 [--provider openai --model o4-mini] [--json]
+
+agentlens prompts list [--json]
+agentlens prompts show <prompt-id> [--version=2] [--json]
+agentlens prompts diff <prompt-id> --v1 1 --v2 2 [--json]
+```
+
 ### Push a trace
 
 ```bash
