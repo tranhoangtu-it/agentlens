@@ -431,3 +431,50 @@ func TestEvalRunsSortJSONAndFailBelowGate(t *testing.T) {
 		t.Fatalf("expected filtered runs table before fail-below exit, got:\n%s", gateBuf.String())
 	}
 }
+
+func TestPromptsListSortAndJSON(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/prompts" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"prompts":[
+			{"id":"pr-b","name":"Zeta System","latest_version":3,"updated_at":"2026-11-28T10:00:00Z"},
+			{"id":"pr-a","name":"Alpha Planner","latest_version":12,"updated_at":"2026-11-29T12:00:00Z"},
+			{"id":"pr-c","name":"Beta Reviewer","latest_version":5,"updated_at":"2026-11-29T08:00:00Z"}
+		]}`))
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	if err := writePromptsListWithSort(&bytes.Buffer{}, "", 0, "invalid", false); err == nil {
+		t.Fatal("expected error for invalid prompts --sort")
+	}
+
+	var verBuf bytes.Buffer
+	if err := writePromptsListWithSort(&verBuf, "", 2, "version", true); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var doc struct {
+		Prompts []map[string]interface{} `json:"prompts"`
+		Total   int                      `json:"total"`
+	}
+	if err := json.Unmarshal(verBuf.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Total != 2 || doc.Prompts[0]["id"] != "pr-a" || doc.Prompts[1]["id"] != "pr-c" {
+		t.Fatalf("expected [pr-a (v12), pr-c (v5)], got %+v", doc)
+	}
+
+	var nameBuf bytes.Buffer
+	if err := writePromptsListWithSort(&nameBuf, "", 0, "name", false); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	out := nameBuf.String()
+	alphaIdx := strings.Index(out, "Alpha Planner")
+	betaIdx := strings.Index(out, "Beta Reviewer")
+	zetaIdx := strings.Index(out, "Zeta System")
+	if alphaIdx < 0 || betaIdx < alphaIdx || zetaIdx < betaIdx {
+		t.Fatalf("expected prompts sorted by name ascending, got:\n%s", out)
+	}
+}

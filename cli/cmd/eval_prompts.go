@@ -140,6 +140,7 @@ var promptsCmd = &cobra.Command{
 var (
 	promptsListSearch string
 	promptsListLimit  int
+	promptsListSort   string
 	promptsListJSON   bool
 
 	promptsShowVersion int
@@ -156,7 +157,7 @@ var promptsListCmd = &cobra.Command{
 	Short: "List prompt templates",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writePromptsListWithOptions(os.Stdout, promptsListSearch, promptsListLimit, promptsListJSON)
+		return writePromptsListWithSort(os.Stdout, promptsListSearch, promptsListLimit, promptsListSort, promptsListJSON)
 	},
 }
 
@@ -214,6 +215,7 @@ func init() {
 
 	promptsListCmd.Flags().StringVarP(&promptsListSearch, "search", "q", "", "Filter prompt templates by ID, name, or description")
 	promptsListCmd.Flags().IntVar(&promptsListLimit, "limit", 0, "Maximum prompt templates to display (0 = unlimited)")
+	promptsListCmd.Flags().StringVar(&promptsListSort, "sort", "", "Sort prompt templates by: updated, version, name, or id")
 	promptsListCmd.Flags().BoolVar(&promptsListJSON, "json", false, "Output raw JSON")
 
 	promptsShowCmd.Flags().IntVar(&promptsShowVersion, "version", 0, "Show a specific version number")
@@ -658,13 +660,32 @@ func writeEvalRun(w io.Writer, criteriaID string, traceIDs []string, provider, m
 	return nil
 }
 
+func normalizePromptsSortField(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return "", nil
+	case "updated", "version", "name", "id":
+		return strings.ToLower(strings.TrimSpace(raw)), nil
+	default:
+		return "", fmt.Errorf("invalid --sort %q: must be updated, version, name, or id", raw)
+	}
+}
+
 func writePromptsList(w io.Writer, asJSON bool) error {
-	return writePromptsListWithOptions(w, "", 0, asJSON)
+	return writePromptsListWithSort(w, "", 0, "", asJSON)
 }
 
 func writePromptsListWithOptions(w io.Writer, search string, limit int, asJSON bool) error {
+	return writePromptsListWithSort(w, search, limit, "", asJSON)
+}
+
+func writePromptsListWithSort(w io.Writer, search string, limit int, sortBy string, asJSON bool) error {
 	if limit < 0 {
 		return fmt.Errorf("--limit must be non-negative, got %d", limit)
+	}
+	sortKey, err := normalizePromptsSortField(sortBy)
+	if err != nil {
+		return err
 	}
 	params := url.Values{}
 	wantSearch := strings.ToLower(strings.TrimSpace(search))
@@ -678,7 +699,7 @@ func writePromptsListWithOptions(w io.Writer, search string, limit int, asJSON b
 	if err != nil {
 		return err
 	}
-	if asJSON && wantSearch == "" && limit == 0 {
+	if asJSON && wantSearch == "" && limit == 0 && sortKey == "" {
 		return printRawJSON(w, body)
 	}
 	var payload struct {
@@ -699,6 +720,30 @@ func writePromptsListWithOptions(w io.Writer, search string, limit int, asJSON b
 			}
 		}
 		prompts = append(prompts, p)
+	}
+	if sortKey != "" {
+		sort.SliceStable(prompts, func(i, j int) bool {
+			idI, idJ := strVal(prompts[i], "id"), strVal(prompts[j], "id")
+			switch sortKey {
+			case "updated":
+				ui, uj := strVal(prompts[i], "updated_at"), strVal(prompts[j], "updated_at")
+				if ui != uj {
+					return ui > uj
+				}
+			case "version":
+				vi, _ := evalFloatVal(prompts[i], "latest_version")
+				vj, _ := evalFloatVal(prompts[j], "latest_version")
+				if vi != vj {
+					return vi > vj
+				}
+			case "name":
+				ni, nj := strings.ToLower(strVal(prompts[i], "name")), strings.ToLower(strVal(prompts[j], "name"))
+				if ni != nj {
+					return ni < nj
+				}
+			}
+			return idI < idJ
+		})
 	}
 	if limit > 0 && len(prompts) > limit {
 		prompts = prompts[:limit]
