@@ -98,3 +98,31 @@ func TestStatsAndPushFileOTLPCommands(t *testing.T) {
 		t.Fatalf("expected 5 HTTP calls, got %d (%v)", len(seenPaths), seenPaths)
 	}
 }
+
+func TestTraceStatsDateBoundsQueryParams(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("from_date") != "2026-11-01T00:00:00Z" || q.Get("to_date") != "2026-11-29T23:59:59Z" || q.Get("agent_name") != "planner" {
+			t.Fatalf("unexpected stats query params: %s", r.URL.RawQuery)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"traces":[{"id":"t1","agent_name":"planner","status":"completed","duration_ms":150,"total_cost_usd":0.02}],"total":1}`))
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	var buf bytes.Buffer
+	err := writeTraceStatsWithOptions(&buf, traceStatsOptions{
+		Agent:    "planner",
+		FromDate: "2026-11-01T00:00:00Z",
+		ToDate:   "2026-11-29T23:59:59Z",
+		Limit:    25,
+		AsJSON:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), `"total_matching": 1`) {
+		t.Fatalf("unexpected JSON stats output:\n%s", buf.String())
+	}
+}

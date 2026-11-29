@@ -49,9 +49,20 @@ type TraceStatsReport struct {
 	Agents        []AgentStats `json:"agents"`
 }
 
+type traceStatsOptions struct {
+	Agent    string
+	Status   string
+	FromDate string
+	ToDate   string
+	Limit    int
+	AsJSON   bool
+}
+
 var (
 	statsAgent  string
 	statsStatus string
+	statsFrom   string
+	statsTo     string
 	statsLimit  int
 	statsJSON   bool
 )
@@ -61,19 +72,37 @@ var statsCmd = &cobra.Command{
 	Short: "Summarize trace counts, error rate, cost, and P50/P95 latency",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writeTraceStats(os.Stdout, statsAgent, statsStatus, statsLimit, statsJSON)
+		return writeTraceStatsWithOptions(os.Stdout, traceStatsOptions{
+			Agent:    statsAgent,
+			Status:   statsStatus,
+			FromDate: statsFrom,
+			ToDate:   statsTo,
+			Limit:    statsLimit,
+			AsJSON:   statsJSON,
+		})
 	},
 }
 
 func init() {
 	statsCmd.Flags().StringVar(&statsAgent, "agent", "", "Filter by agent name")
 	statsCmd.Flags().StringVar(&statsStatus, "status", "", "Filter by trace status (completed, running, error)")
+	statsCmd.Flags().StringVar(&statsFrom, "from", "", "ISO date lower bound on created_at")
+	statsCmd.Flags().StringVar(&statsTo, "to", "", "ISO date upper bound on created_at")
 	statsCmd.Flags().IntVar(&statsLimit, "limit", 200, "Maximum traces to sample (1..200)")
 	statsCmd.Flags().BoolVar(&statsJSON, "json", false, "Output JSON report")
 }
 
 func writeTraceStats(w io.Writer, agent, status string, limit int, asJSON bool) error {
-	if limit < 1 || limit > 200 {
+	return writeTraceStatsWithOptions(w, traceStatsOptions{
+		Agent:  agent,
+		Status: status,
+		Limit:  limit,
+		AsJSON: asJSON,
+	})
+}
+
+func writeTraceStatsWithOptions(w io.Writer, opts traceStatsOptions) error {
+	if opts.Limit < 1 || opts.Limit > 200 {
 		return fmt.Errorf("--limit must be between 1 and 200")
 	}
 	client, err := newClient()
@@ -82,12 +111,18 @@ func writeTraceStats(w io.Writer, agent, status string, limit int, asJSON bool) 
 	}
 
 	params := url.Values{}
-	params.Set("limit", strconv.Itoa(limit))
-	if agent != "" {
-		params.Set("agent_name", agent)
+	params.Set("limit", strconv.Itoa(opts.Limit))
+	if opts.Agent != "" {
+		params.Set("agent_name", opts.Agent)
 	}
-	if status != "" {
-		params.Set("status", status)
+	if opts.Status != "" {
+		params.Set("status", opts.Status)
+	}
+	if opts.FromDate != "" {
+		params.Set("from_date", opts.FromDate)
+	}
+	if opts.ToDate != "" {
+		params.Set("to_date", opts.ToDate)
 	}
 
 	resp, err := client.Get("/api/traces", params)
@@ -108,7 +143,7 @@ func writeTraceStats(w io.Writer, agent, status string, limit int, asJSON bool) 
 	report := computeTraceStats(records, total)
 
 	out := &output.Writer{Out: w, Err: os.Stderr}
-	if asJSON {
+	if opts.AsJSON {
 		return out.PrintJSON(report)
 	}
 

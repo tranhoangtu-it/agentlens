@@ -41,9 +41,12 @@ type tracesListOptions struct {
 	Query    string
 	FromDate string
 	ToDate   string
+	MinCost  *float64
+	MaxCost  *float64
 	Sort     string
 	Order    string
 	Limit    int
+	Offset   int
 	AsJSON   bool
 }
 
@@ -53,9 +56,12 @@ var (
 	listQuery    string
 	listFromDate string
 	listToDate   string
+	listMinCost  float64
+	listMaxCost  float64
 	listSort     string
 	listOrder    string
 	listLimit    int
+	listOffset   int
 	listJSON     bool
 )
 
@@ -72,27 +78,55 @@ func init() {
 	tracesListCmd.Flags().StringVarP(&listQuery, "query", "q", "", "Search substring in agent name")
 	tracesListCmd.Flags().StringVar(&listFromDate, "from", "", "ISO date lower bound on created_at")
 	tracesListCmd.Flags().StringVar(&listToDate, "to", "", "ISO date upper bound on created_at")
+	tracesListCmd.Flags().Float64Var(&listMinCost, "min-cost", 0, "Minimum trace total_cost_usd")
+	tracesListCmd.Flags().Float64Var(&listMaxCost, "max-cost", 0, "Maximum trace total_cost_usd")
 	tracesListCmd.Flags().StringVar(&listSort, "sort", "", "Sort field (created_at, duration_ms, total_cost_usd)")
 	tracesListCmd.Flags().StringVar(&listOrder, "order", "", "Sort order (asc, desc)")
 	tracesListCmd.Flags().IntVar(&listLimit, "limit", 20, "Maximum number of traces to return")
+	tracesListCmd.Flags().IntVar(&listOffset, "offset", 0, "Offset into trace results")
 	tracesListCmd.Flags().BoolVar(&listJSON, "json", false, "Output raw JSON")
 }
 
 func runTracesList(cmd *cobra.Command, args []string) error {
+	var minCostPtr, maxCostPtr *float64
+	if cmd != nil && cmd.Flags().Changed("min-cost") {
+		v := listMinCost
+		minCostPtr = &v
+	}
+	if cmd != nil && cmd.Flags().Changed("max-cost") {
+		v := listMaxCost
+		maxCostPtr = &v
+	}
 	return writeTracesList(os.Stdout, tracesListOptions{
 		Status:   listStatus,
 		Agent:    listAgent,
 		Query:    listQuery,
 		FromDate: listFromDate,
 		ToDate:   listToDate,
+		MinCost:  minCostPtr,
+		MaxCost:  maxCostPtr,
 		Sort:     listSort,
 		Order:    listOrder,
 		Limit:    listLimit,
+		Offset:   listOffset,
 		AsJSON:   listJSON,
 	})
 }
 
 func writeTracesList(w io.Writer, opts tracesListOptions) error {
+	if opts.MinCost != nil && *opts.MinCost < 0 {
+		return fmt.Errorf("--min-cost must be non-negative")
+	}
+	if opts.MaxCost != nil && *opts.MaxCost < 0 {
+		return fmt.Errorf("--max-cost must be non-negative")
+	}
+	if opts.MinCost != nil && opts.MaxCost != nil && *opts.MinCost > *opts.MaxCost {
+		return fmt.Errorf("--min-cost (%.6f) cannot exceed --max-cost (%.6f)", *opts.MinCost, *opts.MaxCost)
+	}
+	if opts.Offset < 0 {
+		return fmt.Errorf("--offset must be non-negative")
+	}
+
 	client, err := newClient()
 	if err != nil {
 		return err
@@ -114,6 +148,12 @@ func writeTracesList(w io.Writer, opts tracesListOptions) error {
 	if opts.ToDate != "" {
 		params.Set("to_date", opts.ToDate)
 	}
+	if opts.MinCost != nil {
+		params.Set("min_cost", strconv.FormatFloat(*opts.MinCost, 'f', -1, 64))
+	}
+	if opts.MaxCost != nil {
+		params.Set("max_cost", strconv.FormatFloat(*opts.MaxCost, 'f', -1, 64))
+	}
 	if opts.Sort != "" {
 		params.Set("sort", opts.Sort)
 	}
@@ -122,6 +162,9 @@ func writeTracesList(w io.Writer, opts tracesListOptions) error {
 	}
 	if opts.Limit > 0 {
 		params.Set("limit", strconv.Itoa(opts.Limit))
+	}
+	if opts.Offset > 0 {
+		params.Set("offset", strconv.Itoa(opts.Offset))
 	}
 
 	resp, err := client.Get("/api/traces", params)

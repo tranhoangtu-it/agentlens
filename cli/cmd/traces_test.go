@@ -281,3 +281,38 @@ func TestTracesListFiltersAndServerEnvelope(t *testing.T) {
 		}
 	}
 }
+
+func TestTracesListCostAndOffsetFilters(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("min_cost") != "0.01" || q.Get("max_cost") != "1.5" || q.Get("offset") != "5" {
+			t.Fatalf("unexpected query params: %s", r.URL.RawQuery)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"traces":[],"total":0}`))
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	neg := -0.1
+	posHigh := 2.0
+	posLow := 0.5
+	if err := writeTracesList(&bytes.Buffer{}, tracesListOptions{MinCost: &neg}); err == nil {
+		t.Fatal("expected error for negative --min-cost")
+	}
+	if err := writeTracesList(&bytes.Buffer{}, tracesListOptions{MinCost: &posHigh, MaxCost: &posLow}); err == nil {
+		t.Fatal("expected error when --min-cost > --max-cost")
+	}
+	if err := writeTracesList(&bytes.Buffer{}, tracesListOptions{Offset: -1}); err == nil {
+		t.Fatal("expected error for negative --offset")
+	}
+
+	minC, maxC := 0.01, 1.5
+	var out bytes.Buffer
+	if err := writeTracesList(&out, tracesListOptions{MinCost: &minC, MaxCost: &maxC, Offset: 5}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "No traces found.") {
+		t.Fatalf("unexpected empty traces output: %q", out.String())
+	}
+}
