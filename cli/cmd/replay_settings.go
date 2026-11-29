@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -23,7 +24,9 @@ var replayCmd = &cobra.Command{
 }
 
 var (
-	replayListJSON bool
+	replayListSearch string
+	replayListLimit  int
+	replayListJSON   bool
 
 	replayShowJSON bool
 
@@ -40,7 +43,7 @@ var replayListCmd = &cobra.Command{
 	Short: "List replay sessions for a trace",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writeReplayList(os.Stdout, args[0], replayListJSON)
+		return writeReplayListWithOptions(os.Stdout, args[0], replayListSearch, replayListLimit, replayListJSON)
 	},
 }
 
@@ -106,6 +109,8 @@ var settingsSetCmd = &cobra.Command{
 }
 
 func init() {
+	replayListCmd.Flags().StringVarP(&replayListSearch, "search", "q", "", "Filter replay sessions by ID, name, or notes")
+	replayListCmd.Flags().IntVar(&replayListLimit, "limit", 0, "Maximum number of replay sessions to display")
 	replayListCmd.Flags().BoolVar(&replayListJSON, "json", false, "Output raw JSON")
 	replayShowCmd.Flags().BoolVar(&replayShowJSON, "json", false, "Output raw JSON")
 
@@ -133,11 +138,26 @@ func init() {
 }
 
 func writeReplayList(w io.Writer, traceID string, asJSON bool) error {
+	return writeReplayListWithOptions(w, traceID, "", 0, asJSON)
+}
+
+func writeReplayListWithOptions(w io.Writer, traceID, search string, limit int, asJSON bool) error {
 	if strings.TrimSpace(traceID) == "" {
 		return fmt.Errorf("trace-id must not be empty")
 	}
+	if limit < 0 {
+		return fmt.Errorf("--limit must be non-negative, got %d", limit)
+	}
+	params := url.Values{}
+	wantSearch := strings.ToLower(strings.TrimSpace(search))
+	if wantSearch != "" {
+		params.Set("q", strings.TrimSpace(search))
+	}
+	if limit > 0 {
+		params.Set("limit", strconv.Itoa(limit))
+	}
 	path := "/api/traces/" + url.PathEscape(traceID) + "/replay-sessions"
-	body, err := doJSONRequest(http.MethodGet, path, nil, nil)
+	body, err := doJSONRequest(http.MethodGet, path, params, nil)
 	if err != nil {
 		return err
 	}
@@ -151,13 +171,28 @@ func writeReplayList(w io.Writer, traceID string, asJSON bool) error {
 		fmt.Fprintln(w, string(body))
 		return nil
 	}
-	if len(payload.Sessions) == 0 {
+	sessions := make([]map[string]interface{}, 0, len(payload.Sessions))
+	for _, s := range payload.Sessions {
+		if wantSearch != "" {
+			id := strings.ToLower(strVal(s, "id"))
+			name := strings.ToLower(strVal(s, "name"))
+			notes := strings.ToLower(strVal(s, "notes"))
+			if !strings.Contains(id, wantSearch) && !strings.Contains(name, wantSearch) && !strings.Contains(notes, wantSearch) {
+				continue
+			}
+		}
+		sessions = append(sessions, s)
+		if limit > 0 && len(sessions) >= limit {
+			break
+		}
+	}
+	if len(sessions) == 0 {
 		fmt.Fprintln(w, "No replay sessions found for this trace.")
 		return nil
 	}
 	out := &output.Writer{Out: w, Err: os.Stderr}
-	rows := make([][]string, 0, len(payload.Sessions))
-	for _, s := range payload.Sessions {
+	rows := make([][]string, 0, len(sessions))
+	for _, s := range sessions {
 		rows = append(rows, []string{
 			strVal(s, "id"),
 			output.Truncate(strVal(s, "name"), 36),

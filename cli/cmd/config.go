@@ -3,10 +3,14 @@ package cmd
 
 import (
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/spf13/cobra"
+	"github.com/tranhoangtu-it/agentlens/cli/internal/output"
 )
+
+var configShowJSON bool
 
 var configCmd = &cobra.Command{
 	Use:   "config",
@@ -33,6 +37,7 @@ var configShowCmd = &cobra.Command{
 }
 
 func init() {
+	configShowCmd.Flags().BoolVar(&configShowJSON, "json", false, "Output configuration as JSON (with masked API key)")
 	configCmd.AddCommand(configSetCmd)
 	configCmd.AddCommand(configShowCmd)
 }
@@ -69,19 +74,33 @@ func runConfigSet(cmd *cobra.Command, args []string) error {
 }
 
 func runConfigShow(cmd *cobra.Command, args []string) error {
+	return writeConfigShow(os.Stdout, configShowJSON)
+}
+
+func maskAPIKey(key string) string {
+	if key == "" {
+		return "(not set)"
+	}
+	if len(key) > 8 {
+		return key[:4] + "****" + key[len(key)-4:]
+	}
+	return "****"
+}
+
+func writeConfigShow(w io.Writer, asJSON bool) error {
 	cfg, err := loadConfig()
 	if err != nil {
 		return err
 	}
 
-	// Mask the API key for display.
-	maskedKey := "(not set)"
-	if cfg.APIKey != "" {
-		if len(cfg.APIKey) > 8 {
-			maskedKey = cfg.APIKey[:4] + "****" + cfg.APIKey[len(cfg.APIKey)-4:]
-		} else {
-			maskedKey = "****"
-		}
+	maskedKey := maskAPIKey(cfg.APIKey)
+	if asJSON {
+		out := &output.Writer{Out: w, Err: os.Stderr}
+		return out.PrintJSON(map[string]interface{}{
+			"endpoint":       cfg.Endpoint,
+			"api_key_set":    cfg.APIKey != "",
+			"api_key_masked": maskedKey,
+		})
 	}
 
 	endpoint := cfg.Endpoint
@@ -89,7 +108,7 @@ func runConfigShow(cmd *cobra.Command, args []string) error {
 		endpoint = "(not set)"
 	}
 
-	fmt.Fprintf(os.Stdout, "endpoint : %s\n", endpoint)
-	fmt.Fprintf(os.Stdout, "api-key  : %s\n", maskedKey)
+	fmt.Fprintf(w, "endpoint : %s\n", endpoint)
+	fmt.Fprintf(w, "api-key  : %s\n", maskedKey)
 	return nil
 }

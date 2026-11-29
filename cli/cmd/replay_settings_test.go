@@ -129,3 +129,43 @@ func TestSettingsCommands(t *testing.T) {
 		t.Fatal("expected invalid provider error")
 	}
 }
+
+func TestConfigShowAndReplayListFilters(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/traces/tr-1/replay-sessions" {
+			if r.URL.Query().Get("q") != "warmer" || r.URL.Query().Get("limit") != "1" {
+				t.Fatalf("unexpected replay query: %s", r.URL.RawQuery)
+			}
+			_, _ = w.Write([]byte(`{"sessions":[{"id":"rs-1","trace_id":"tr-1","name":"Try warmer prompt","notes":"temp=0.8","created_at":"2026-11-29T00:00:00Z"},{"id":"rs-2","trace_id":"tr-1","name":"Baseline","notes":"temp=0.2","created_at":"2026-11-29T00:00:00Z"}]}`))
+			return
+		}
+		t.Fatalf("unexpected %s %s", r.Method, r.URL.String())
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	var cfgJSON bytes.Buffer
+	if err := writeConfigShow(&cfgJSON, true); err != nil {
+		t.Fatal(err)
+	}
+	var cfgMap map[string]interface{}
+	if err := json.Unmarshal(cfgJSON.Bytes(), &cfgMap); err != nil {
+		t.Fatalf("invalid config JSON: %v\n%s", err, cfgJSON.String())
+	}
+	if cfgMap["endpoint"] != srv.URL || cfgMap["api_key_set"] != true || cfgMap["api_key_masked"] != "****" {
+		t.Fatalf("unexpected config show JSON: %+v", cfgMap)
+	}
+
+	var listBuf bytes.Buffer
+	if err := writeReplayListWithOptions(&listBuf, "tr-1", "warmer", 1, false); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(listBuf.String(), "rs-1") || strings.Contains(listBuf.String(), "rs-2") {
+		t.Fatalf("unexpected filtered replay list:\n%s", listBuf.String())
+	}
+
+	if err := writeReplayListWithOptions(&bytes.Buffer{}, "tr-1", "", -1, false); err == nil {
+		t.Fatal("expected negative --limit error")
+	}
+}
