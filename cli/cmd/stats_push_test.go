@@ -225,3 +225,47 @@ func TestTraceStatsP99AndSLOThresholds(t *testing.T) {
 		t.Fatalf("expected p99_duration_ms in JSON output:\n%s", failJSON.String())
 	}
 }
+
+func TestTraceStatsAgentSortAndOnlyErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"total": 3,
+			"traces": [
+				{"id":"t1","agent_name":"planner","status":"error","duration_ms":100,"total_cost_usd":0.10},
+				{"id":"t2","agent_name":"planner","status":"completed","duration_ms":100,"total_cost_usd":0.10},
+				{"id":"t3","agent_name":"coder","status":"completed","duration_ms":900,"total_cost_usd":0.85}
+			]
+		}`))
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	if err := writeTraceStatsWithOptions(&bytes.Buffer{}, traceStatsOptions{Limit: 10, Sort: "invalid"}); err == nil {
+		t.Fatal("expected invalid --sort error")
+	}
+
+	var costJSON bytes.Buffer
+	if err := writeTraceStatsWithOptions(&costJSON, traceStatsOptions{Limit: 50, Sort: "cost", AsJSON: true}); err != nil {
+		t.Fatal(err)
+	}
+	var rep TraceStatsReport
+	if err := json.Unmarshal(costJSON.Bytes(), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Agents) != 2 || rep.Agents[0].AgentName != "coder" {
+		t.Fatalf("expected coder first when sorted by cost, got %+v", rep.Agents)
+	}
+
+	var errOnlyJSON bytes.Buffer
+	if err := writeTraceStatsWithOptions(&errOnlyJSON, traceStatsOptions{Limit: 50, Sort: "duration", OnlyErrors: true, AsJSON: true}); err != nil {
+		t.Fatal(err)
+	}
+	var errRep TraceStatsReport
+	if err := json.Unmarshal(errOnlyJSON.Bytes(), &errRep); err != nil {
+		t.Fatal(err)
+	}
+	if len(errRep.Agents) != 1 || errRep.Agents[0].AgentName != "planner" {
+		t.Fatalf("expected only planner with --only-errors, got %+v", errRep.Agents)
+	}
+}

@@ -93,7 +93,7 @@ LangChain, CrewAI, AutoGen, LlamaIndex, Google ADK, MCP, Semantic Kernel (stub)
 ### Developer Tools
 | Tool | Description |
 |------|-------------|
-| Go CLI | `agentlens traces`, `agents --stats --sort`, `health --exit-code`, `alerts summary --max-unresolved`, `replay list --sort name --search ... --json`, `replay create --modifications-file`, `stats`, `prompts` |
+| Go CLI | `agentlens traces`, `agents --stats --sort`, `health --exit-code`, `alerts summary --max-unresolved`, `replay list --sort name --search ... --json`, `replay create --modifications-file`, `stats --sort cost --only-errors`, `prompts` |
 | VS Code Extension | Sidebar traces, detail webview, status bar |
 
 ## Why AgentLens vs Alternatives?

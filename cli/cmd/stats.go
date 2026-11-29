@@ -60,6 +60,8 @@ type traceStatsOptions struct {
 	FromDate     string
 	ToDate       string
 	Limit        int
+	Sort         string
+	OnlyErrors   bool
 	AsJSON       bool
 	MaxErrorRate *float64
 	MaxP95Ms     *float64
@@ -72,6 +74,8 @@ var (
 	statsFrom         string
 	statsTo           string
 	statsLimit        int
+	statsSort         string
+	statsOnlyErrors   bool
 	statsJSON         bool
 	statsMaxErrorRate float64
 	statsMaxP95Ms     float64
@@ -84,12 +88,14 @@ var statsCmd = &cobra.Command{
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		opts := traceStatsOptions{
-			Agent:    statsAgent,
-			Status:   statsStatus,
-			FromDate: statsFrom,
-			ToDate:   statsTo,
-			Limit:    statsLimit,
-			AsJSON:   statsJSON,
+			Agent:      statsAgent,
+			Status:     statsStatus,
+			FromDate:   statsFrom,
+			ToDate:     statsTo,
+			Limit:      statsLimit,
+			Sort:       statsSort,
+			OnlyErrors: statsOnlyErrors,
+			AsJSON:     statsJSON,
 		}
 		if cmd.Flags().Changed("max-error-rate") {
 			v := statsMaxErrorRate
@@ -113,6 +119,8 @@ func init() {
 	statsCmd.Flags().StringVar(&statsFrom, "from", "", "ISO date lower bound on created_at")
 	statsCmd.Flags().StringVar(&statsTo, "to", "", "ISO date upper bound on created_at")
 	statsCmd.Flags().IntVar(&statsLimit, "limit", 200, "Maximum traces to sample (1..200)")
+	statsCmd.Flags().StringVar(&statsSort, "sort", "traces", "Sort per-agent breakdown (traces|errors|cost|duration|name)")
+	statsCmd.Flags().BoolVar(&statsOnlyErrors, "only-errors", false, "Only show agents with errors > 0 in breakdown")
 	statsCmd.Flags().Float64Var(&statsMaxErrorRate, "max-error-rate", 0, "Exit non-zero if error rate (%) exceeds this threshold (0..100)")
 	statsCmd.Flags().Float64Var(&statsMaxP95Ms, "max-p95-ms", 0, "Exit non-zero if P95 latency (ms) exceeds this threshold (> 0)")
 	statsCmd.Flags().Float64Var(&statsMaxCost, "max-cost", 0, "Exit non-zero if total cost (USD) exceeds this threshold (>= 0)")
@@ -128,7 +136,56 @@ func writeTraceStats(w io.Writer, agent, status string, limit int, asJSON bool) 
 	})
 }
 
+func validateStatsSort(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "traces":
+		return "traces", nil
+	case "errors", "cost", "duration", "name":
+		return strings.ToLower(strings.TrimSpace(raw)), nil
+	default:
+		return "", fmt.Errorf("invalid --sort %q (must be traces, errors, cost, duration, or name)", raw)
+	}
+}
+
+func sortAndFilterAgentStats(agents []AgentStats, sortBy string, onlyErrors bool) []AgentStats {
+	out := make([]AgentStats, 0, len(agents))
+	for _, a := range agents {
+		if onlyErrors && a.Errors == 0 {
+			continue
+		}
+		out = append(out, a)
+	}
+	norm := strings.ToLower(strings.TrimSpace(sortBy))
+	sort.Slice(out, func(i, j int) bool {
+		switch norm {
+		case "errors":
+			if out[i].Errors != out[j].Errors {
+				return out[i].Errors > out[j].Errors
+			}
+		case "cost":
+			if out[i].TotalCostUSD != out[j].TotalCostUSD {
+				return out[i].TotalCostUSD > out[j].TotalCostUSD
+			}
+		case "duration":
+			if out[i].AvgDurationMs != out[j].AvgDurationMs {
+				return out[i].AvgDurationMs > out[j].AvgDurationMs
+			}
+		case "name":
+			return strings.ToLower(out[i].AgentName) < strings.ToLower(out[j].AgentName)
+		default:
+			if out[i].Traces != out[j].Traces {
+				return out[i].Traces > out[j].Traces
+			}
+		}
+		return out[i].AgentName < out[j].AgentName
+	})
+	return out
+}
+
 func validateStatsThresholds(opts traceStatsOptions) error {
+	if _, err := validateStatsSort(opts.Sort); err != nil {
+		return err
+	}
 	if opts.MaxErrorRate != nil && (math.IsNaN(*opts.MaxErrorRate) || *opts.MaxErrorRate < 0 || *opts.MaxErrorRate > 100) {
 		return fmt.Errorf("--max-error-rate must be between 0 and 100")
 	}
@@ -201,6 +258,7 @@ func writeTraceStatsWithOptions(w io.Writer, opts traceStatsOptions) error {
 		return err
 	}
 	report := computeTraceStats(records, total)
+	report.Agents = sortAndFilterAgentStats(report.Agents, opts.Sort, opts.OnlyErrors)
 
 	out := &output.Writer{Out: w, Err: os.Stderr}
 	if opts.AsJSON {
