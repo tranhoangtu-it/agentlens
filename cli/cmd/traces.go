@@ -251,8 +251,10 @@ func writeTracesList(w io.Writer, opts tracesListOptions) error {
 // ---- traces show ------------------------------------------------------------
 
 var (
-	showJSON     bool
-	showSpanType string
+	showJSON       bool
+	showSpanType   string
+	showSpanStatus string
+	showSpanName   string
 )
 
 var tracesShowCmd = &cobra.Command{
@@ -265,13 +267,40 @@ var tracesShowCmd = &cobra.Command{
 func init() {
 	tracesShowCmd.Flags().BoolVar(&showJSON, "json", false, "Output raw JSON")
 	tracesShowCmd.Flags().StringVar(&showSpanType, "type", "", "Filter spans by span type (e.g. llm_call, tool_call)")
+	tracesShowCmd.Flags().StringVar(&showSpanStatus, "status", "", "Filter spans by status (e.g. error, ok)")
+	tracesShowCmd.Flags().StringVar(&showSpanName, "name", "", "Filter spans by case-insensitive name substring")
 }
 
 func runTracesShow(cmd *cobra.Command, args []string) error {
-	return writeTraceShow(os.Stdout, args[0], showSpanType, showJSON)
+	return writeTraceShowWithOptions(os.Stdout, args[0], showSpanType, showSpanStatus, showSpanName, showJSON)
 }
 
 func writeTraceShow(w io.Writer, traceID, spanTypeFilter string, asJSON bool) error {
+	return writeTraceShowWithOptions(w, traceID, spanTypeFilter, "", "", asJSON)
+}
+
+func filterTraceSpans(spans []interface{}, typeFilter, statusFilter, nameFilter string) []interface{} {
+	wantType := strings.ToLower(strings.TrimSpace(typeFilter))
+	wantStatus := strings.ToLower(strings.TrimSpace(statusFilter))
+	wantName := strings.ToLower(strings.TrimSpace(nameFilter))
+	filtered := make([]interface{}, 0, len(spans))
+	for _, s := range spans {
+		span, _ := s.(map[string]interface{})
+		if wantType != "" && strings.ToLower(strVal(span, "type")) != wantType {
+			continue
+		}
+		if wantStatus != "" && strings.ToLower(strVal(span, "status")) != wantStatus {
+			continue
+		}
+		if wantName != "" && !strings.Contains(strings.ToLower(strVal(span, "name")), wantName) {
+			continue
+		}
+		filtered = append(filtered, s)
+	}
+	return filtered
+}
+
+func writeTraceShowWithOptions(w io.Writer, traceID, spanTypeFilter, spanStatusFilter, spanNameFilter string, asJSON bool) error {
 	if traceID == "" {
 		return fmt.Errorf("trace-id must not be empty")
 	}
@@ -292,8 +321,12 @@ func writeTraceShow(w io.Writer, traceID, spanTypeFilter string, asJSON bool) er
 		return fmt.Errorf("reading response: %w", err)
 	}
 
+	hasSpanFilters := strings.TrimSpace(spanTypeFilter) != "" ||
+		strings.TrimSpace(spanStatusFilter) != "" ||
+		strings.TrimSpace(spanNameFilter) != ""
+
 	out := &output.Writer{Out: w, Err: os.Stderr}
-	if asJSON {
+	if asJSON && !hasSpanFilters {
 		var v interface{}
 		if err := json.Unmarshal(body, &v); err != nil {
 			fmt.Fprintln(w, string(body))
@@ -306,6 +339,15 @@ func writeTraceShow(w io.Writer, traceID, spanTypeFilter string, asJSON bool) er
 	if err := json.Unmarshal(body, &trace); err != nil {
 		fmt.Fprintln(w, string(body))
 		return nil
+	}
+
+	if asJSON {
+		if spansRaw, ok := trace["spans"]; ok {
+			if spans, ok := spansRaw.([]interface{}); ok {
+				trace["spans"] = filterTraceSpans(spans, spanTypeFilter, spanStatusFilter, spanNameFilter)
+			}
+		}
+		return out.PrintJSON(trace)
 	}
 
 	tid := strVal(trace, "trace_id")
@@ -342,26 +384,22 @@ func writeTraceShow(w io.Writer, traceID, spanTypeFilter string, asJSON bool) er
 		return nil
 	}
 
-	filterLower := strings.ToLower(strings.TrimSpace(spanTypeFilter))
+	filtered := filterTraceSpans(spans, spanTypeFilter, spanStatusFilter, spanNameFilter)
 	headers := []string{"SPAN ID", "NAME", "TYPE", "STATUS", "DURATION", "COST"}
-	rows := make([][]string, 0, len(spans))
-	for _, s := range spans {
+	rows := make([][]string, 0, len(filtered))
+	for _, s := range filtered {
 		span, _ := s.(map[string]interface{})
-		sType := strVal(span, "type")
-		if filterLower != "" && strings.ToLower(sType) != filterLower {
-			continue
-		}
 		rows = append(rows, []string{
 			spanIDVal(span),
 			output.Truncate(strVal(span, "name"), 32),
-			sType,
+			strVal(span, "type"),
 			strVal(span, "status"),
 			spanDurationVal(span),
 			spanCostVal(span),
 		})
 	}
 	if len(rows) == 0 {
-		fmt.Fprintf(w, "No spans matching type %q.\n", spanTypeFilter)
+		fmt.Fprintln(w, "No spans matched the requested filters.")
 		return nil
 	}
 	out.PrintTable(headers, rows)
@@ -414,7 +452,13 @@ func runTracesTail(cmd *cobra.Command, args []string) error {
 
 // ---- traces diff ------------------------------------------------------------
 
-var diffJSON bool
+var (
+	diffOnlyChanged bool
+	diffExitCode    bool
+	diffJSON        bool
+)
+
+var errTraceDiffDetected = fmt.Errorf("trace differences detected")
 
 var tracesDiffCmd = &cobra.Command{
 	Use:   "diff <id1> <id2>",
@@ -424,30 +468,53 @@ var tracesDiffCmd = &cobra.Command{
 }
 
 func init() {
+	tracesDiffCmd.Flags().BoolVar(&diffOnlyChanged, "only-changed", false, "Only display spans that changed, were added, or were removed")
+	tracesDiffCmd.Flags().BoolVar(&diffExitCode, "exit-code", false, "Exit with non-zero status when any span differs")
 	tracesDiffCmd.Flags().BoolVar(&diffJSON, "json", false, "Output raw JSON")
 }
 
 func runTracesDiff(cmd *cobra.Command, args []string) error {
-	return writeTracesDiff(os.Stdout, args[0], args[1], diffJSON)
+	return writeTracesDiffWithOptions(os.Stdout, args[0], args[1], diffOnlyChanged, diffExitCode, diffJSON)
+}
+
+type compareMatchedSpan struct {
+	LeftSpanID      string   `json:"left_span_id"`
+	RightSpanID     string   `json:"right_span_id"`
+	Status          string   `json:"status"`
+	DurationDeltaMs *float64 `json:"duration_delta_ms"`
+	CostDeltaUSD    *float64 `json:"cost_delta_usd"`
 }
 
 type comparePayload struct {
 	Left  map[string]interface{} `json:"left"`
 	Right map[string]interface{} `json:"right"`
 	Diff  *struct {
-		Matched []struct {
-			LeftSpanID      string   `json:"left_span_id"`
-			RightSpanID     string   `json:"right_span_id"`
-			Status          string   `json:"status"`
-			DurationDeltaMs *float64 `json:"duration_delta_ms"`
-			CostDeltaUSD    *float64 `json:"cost_delta_usd"`
-		} `json:"matched"`
-		LeftOnly  []string `json:"left_only"`
-		RightOnly []string `json:"right_only"`
+		Matched   []compareMatchedSpan `json:"matched"`
+		LeftOnly  []string             `json:"left_only"`
+		RightOnly []string             `json:"right_only"`
 	} `json:"diff"`
 }
 
+func hasTraceDiff(cmp *comparePayload) bool {
+	if cmp == nil || cmp.Diff == nil {
+		return false
+	}
+	if len(cmp.Diff.LeftOnly) > 0 || len(cmp.Diff.RightOnly) > 0 {
+		return true
+	}
+	for _, m := range cmp.Diff.Matched {
+		if m.Status != "identical" {
+			return true
+		}
+	}
+	return false
+}
+
 func writeTracesDiff(w io.Writer, id1, id2 string, asJSON bool) error {
+	return writeTracesDiffWithOptions(w, id1, id2, false, false, asJSON)
+}
+
+func writeTracesDiffWithOptions(w io.Writer, id1, id2 string, onlyChanged, exitOnDiff, asJSON bool) error {
 	client, err := newClient()
 	if err != nil {
 		return err
@@ -468,18 +535,38 @@ func writeTracesDiff(w io.Writer, id1, id2 string, asJSON bool) error {
 		return fmt.Errorf("reading response: %w", err)
 	}
 
+	var cmp comparePayload
+	parsedOK := json.Unmarshal(body, &cmp) == nil
+	diffFound := parsedOK && hasTraceDiff(&cmp)
+
 	out := &output.Writer{Out: w, Err: os.Stderr}
 	if asJSON {
-		var v interface{}
-		if err := json.Unmarshal(body, &v); err != nil {
-			fmt.Fprintln(w, string(body))
-			return nil
+		if onlyChanged && parsedOK && cmp.Diff != nil {
+			changedOnly := make([]compareMatchedSpan, 0, len(cmp.Diff.Matched))
+			for _, m := range cmp.Diff.Matched {
+				if m.Status != "identical" {
+					changedOnly = append(changedOnly, m)
+				}
+			}
+			cmp.Diff.Matched = changedOnly
+			if err := out.PrintJSON(cmp); err != nil {
+				return err
+			}
+		} else {
+			var v interface{}
+			if err := json.Unmarshal(body, &v); err != nil {
+				fmt.Fprintln(w, string(body))
+			} else if err := out.PrintJSON(v); err != nil {
+				return err
+			}
 		}
-		return out.PrintJSON(v)
+		if exitOnDiff && diffFound {
+			return errTraceDiffDetected
+		}
+		return nil
 	}
 
-	var cmp comparePayload
-	if err := json.Unmarshal(body, &cmp); err != nil || cmp.Diff == nil {
+	if !parsedOK || cmp.Diff == nil {
 		var v interface{}
 		if jErr := json.Unmarshal(body, &v); jErr != nil {
 			fmt.Fprintln(w, string(body))
@@ -489,11 +576,16 @@ func writeTracesDiff(w io.Writer, id1, id2 string, asJSON bool) error {
 	}
 
 	identical, changed := 0, 0
+	displayMatched := make([]compareMatchedSpan, 0, len(cmp.Diff.Matched))
 	for _, m := range cmp.Diff.Matched {
 		if m.Status == "identical" {
 			identical++
+			if !onlyChanged {
+				displayMatched = append(displayMatched, m)
+			}
 		} else {
 			changed++
+			displayMatched = append(displayMatched, m)
 		}
 	}
 
@@ -503,10 +595,10 @@ func writeTracesDiff(w io.Writer, id1, id2 string, asJSON bool) error {
 	fmt.Fprintf(w, "Left Only   : %d\n", len(cmp.Diff.LeftOnly))
 	fmt.Fprintf(w, "Right Only  : %d\n\n", len(cmp.Diff.RightOnly))
 
-	if len(cmp.Diff.Matched) > 0 {
+	if len(displayMatched) > 0 {
 		headers := []string{"LEFT SPAN", "RIGHT SPAN", "STATUS", "DURATION DELTA", "COST DELTA"}
-		rows := make([][]string, 0, len(cmp.Diff.Matched))
-		for _, m := range cmp.Diff.Matched {
+		rows := make([][]string, 0, len(displayMatched))
+		for _, m := range displayMatched {
 			rows = append(rows, []string{
 				m.LeftSpanID,
 				m.RightSpanID,
@@ -523,6 +615,9 @@ func writeTracesDiff(w io.Writer, id1, id2 string, asJSON bool) error {
 	}
 	if len(cmp.Diff.RightOnly) > 0 {
 		fmt.Fprintf(w, "Right-only spans : %s\n", strings.Join(cmp.Diff.RightOnly, ", "))
+	}
+	if exitOnDiff && diffFound {
+		return errTraceDiffDetected
 	}
 	return nil
 }

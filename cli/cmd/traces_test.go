@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -314,5 +315,77 @@ func TestTracesListCostAndOffsetFilters(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "No traces found.") {
 		t.Fatalf("unexpected empty traces output: %q", out.String())
+	}
+}
+
+func TestTraceShowSpanFiltersAndDiffOptions(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/traces/tr-show-2":
+			_, _ = w.Write([]byte(`{
+				"trace_id": "tr-show-2",
+				"agent_name": "planner",
+				"status": "error",
+				"spans": [
+					{"span_id": "s1", "name": "gpt-plan", "type": "llm_call", "status": "ok", "duration_ms": 100},
+					{"span_id": "s2", "name": "sql-query", "type": "tool_call", "status": "error", "duration_ms": 250},
+					{"span_id": "s3", "name": "web-fetch", "type": "tool_call", "status": "ok", "duration_ms": 90}
+				]
+			}`))
+		case "/api/traces/compare":
+			_, _ = w.Write([]byte(`{
+				"left": {"id": "a"},
+				"right": {"id": "b"},
+				"diff": {
+					"matched": [
+						{"left_span_id": "s1", "right_span_id": "s1", "status": "identical", "duration_delta_ms": 0, "cost_delta_usd": 0},
+						{"left_span_id": "s2", "right_span_id": "s2", "status": "changed", "duration_delta_ms": 40, "cost_delta_usd": 0.001}
+					],
+					"left_only": [],
+					"right_only": []
+				}
+			}`))
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	var showJSONBuf bytes.Buffer
+	if err := writeTraceShowWithOptions(&showJSONBuf, "tr-show-2", "tool_call", "ERROR", "SQL", true); err != nil {
+		t.Fatal(err)
+	}
+	var traceDoc struct {
+		Spans []map[string]interface{} `json:"spans"`
+	}
+	if err := json.Unmarshal(showJSONBuf.Bytes(), &traceDoc); err != nil {
+		t.Fatal(err)
+	}
+	if len(traceDoc.Spans) != 1 || traceDoc.Spans[0]["span_id"] != "s2" {
+		t.Fatalf("unexpected filtered show JSON spans: %+v", traceDoc.Spans)
+	}
+
+	var diffTable bytes.Buffer
+	err := writeTracesDiffWithOptions(&diffTable, "a", "b", true, true, false)
+	if !errors.Is(err, errTraceDiffDetected) {
+		t.Fatalf("expected errTraceDiffDetected, got %v", err)
+	}
+	if strings.Contains(diffTable.String(), "s1") || !strings.Contains(diffTable.String(), "s2") {
+		t.Fatalf("expected --only-changed to keep s2 and omit s1, got:\n%s", diffTable.String())
+	}
+
+	var diffJSONBuf bytes.Buffer
+	err = writeTracesDiffWithOptions(&diffJSONBuf, "a", "b", true, true, true)
+	if !errors.Is(err, errTraceDiffDetected) {
+		t.Fatalf("expected errTraceDiffDetected in json mode, got %v", err)
+	}
+	var diffDoc comparePayload
+	if err := json.Unmarshal(diffJSONBuf.Bytes(), &diffDoc); err != nil {
+		t.Fatal(err)
+	}
+	if diffDoc.Diff == nil || len(diffDoc.Diff.Matched) != 1 || diffDoc.Diff.Matched[0].LeftSpanID != "s2" {
+		t.Fatalf("unexpected filtered diff JSON: %+v", diffDoc.Diff)
 	}
 }
