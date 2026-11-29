@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -256,5 +257,57 @@ func TestPromptsListLimitAndDiffExitCode(t *testing.T) {
 	}
 	if !strings.Contains(changedJSON.String(), "+new") {
 		t.Fatalf("expected diff JSON still written before exit-code error:\n%s", changedJSON.String())
+	}
+}
+
+func TestEvalScoresFiltersAndFailBelowGate(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/eval/scores" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"scores":[
+			{"criteria_id":"cr-high","avg_score":4.6,"run_count":5},
+			{"criteria_id":"cr-low","avg_score":2.1,"run_count":4},
+			{"criteria_id":"cr-tiny","avg_score":4.9,"run_count":1}
+		]}`))
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	if err := writeEvalScoresWithOptions(&bytes.Buffer{}, evalScoresOptions{MinRuns: -1}); err == nil {
+		t.Fatal("expected error for negative --min-runs")
+	}
+
+	minAvg := 4.0
+	var filteredBuf bytes.Buffer
+	if err := writeEvalScoresWithOptions(&filteredBuf, evalScoresOptions{
+		MinAvg:  &minAvg,
+		MinRuns: 3,
+		AsJSON:  true,
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var doc struct {
+		Scores []map[string]interface{} `json:"scores"`
+	}
+	if err := json.Unmarshal(filteredBuf.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Scores) != 1 || doc.Scores[0]["criteria_id"] != "cr-high" {
+		t.Fatalf("expected only cr-high after min-avg+min-runs, got %+v", doc.Scores)
+	}
+
+	failBelow := 3.0
+	var gateBuf bytes.Buffer
+	err := writeEvalScoresWithOptions(&gateBuf, evalScoresOptions{
+		MinRuns:   3,
+		FailBelow: &failBelow,
+	})
+	if !errors.Is(err, errEvalScoreBelowThreshold) {
+		t.Fatalf("expected errEvalScoreBelowThreshold, got %v", err)
+	}
+	if !strings.Contains(gateBuf.String(), "cr-low") || strings.Contains(gateBuf.String(), "cr-tiny") {
+		t.Fatalf("expected table rendered before fail-below exit, got:\n%s", gateBuf.String())
 	}
 }

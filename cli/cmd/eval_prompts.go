@@ -17,7 +17,10 @@ import (
 	"github.com/tranhoangtu-it/agentlens/cli/internal/output"
 )
 
-var errPromptDiffDetected = errors.New("prompt version differences detected")
+var (
+	errPromptDiffDetected      = errors.New("prompt version differences detected")
+	errEvalScoreBelowThreshold = errors.New("evaluation score below threshold")
+)
 
 // ---- eval -------------------------------------------------------------------
 
@@ -39,8 +42,11 @@ var (
 	evalRunsLimit    int
 	evalRunsJSON     bool
 
-	evalScoresCriteria string
-	evalScoresJSON     bool
+	evalScoresCriteria  string
+	evalScoresMinAvg    float64
+	evalScoresMinRuns   int
+	evalScoresFailBelow float64
+	evalScoresJSON      bool
 
 	evalRunCriteria string
 	evalRunProvider string
@@ -86,7 +92,20 @@ var evalScoresCmd = &cobra.Command{
 	Short: "Show aggregated average scores by criteria",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writeEvalScores(os.Stdout, evalScoresCriteria, evalScoresJSON)
+		opts := evalScoresOptions{
+			CriteriaID: evalScoresCriteria,
+			MinRuns:    evalScoresMinRuns,
+			AsJSON:     evalScoresJSON,
+		}
+		if cmd.Flags().Changed("min-avg") {
+			v := evalScoresMinAvg
+			opts.MinAvg = &v
+		}
+		if cmd.Flags().Changed("fail-below") {
+			v := evalScoresFailBelow
+			opts.FailBelow = &v
+		}
+		return writeEvalScoresWithOptions(os.Stdout, opts)
 	},
 }
 
@@ -161,6 +180,9 @@ func init() {
 	evalRunsCmd.Flags().BoolVar(&evalRunsJSON, "json", false, "Output raw JSON")
 
 	evalScoresCmd.Flags().StringVar(&evalScoresCriteria, "criteria", "", "Filter by criteria ID")
+	evalScoresCmd.Flags().Float64Var(&evalScoresMinAvg, "min-avg", 0, "Only include criteria with avg_score >= value")
+	evalScoresCmd.Flags().IntVar(&evalScoresMinRuns, "min-runs", 0, "Only include criteria with run_count >= N")
+	evalScoresCmd.Flags().Float64Var(&evalScoresFailBelow, "fail-below", 0, "Exit non-zero if any matching avg_score is below threshold")
 	evalScoresCmd.Flags().BoolVar(&evalScoresJSON, "json", false, "Output raw JSON")
 
 	evalRunCmd.Flags().StringVar(&evalRunCriteria, "criteria", "", "Criteria ID to evaluate against (required)")
@@ -389,39 +411,89 @@ func writeEvalRunsWithOptions(w io.Writer, opts evalRunsOptions) error {
 	return nil
 }
 
+type evalScoresOptions struct {
+	CriteriaID string
+	MinAvg     *float64
+	MinRuns    int
+	FailBelow  *float64
+	AsJSON     bool
+}
+
 func writeEvalScores(w io.Writer, criteriaID string, asJSON bool) error {
+	return writeEvalScoresWithOptions(w, evalScoresOptions{
+		CriteriaID: criteriaID,
+		AsJSON:     asJSON,
+	})
+}
+
+func writeEvalScoresWithOptions(w io.Writer, opts evalScoresOptions) error {
+	if opts.MinRuns < 0 {
+		return fmt.Errorf("--min-runs must be non-negative")
+	}
 	params := url.Values{}
-	if criteriaID != "" {
-		params.Set("criteria_id", criteriaID)
+	if opts.CriteriaID != "" {
+		params.Set("criteria_id", opts.CriteriaID)
 	}
 	body, err := doJSONRequest(http.MethodGet, "/api/eval/scores", params, nil)
 	if err != nil {
 		return err
 	}
-	if asJSON {
-		return printRawJSON(w, body)
-	}
 	var payload struct {
 		Scores []map[string]interface{} `json:"scores"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
+		if opts.AsJSON {
+			return printRawJSON(w, body)
+		}
 		fmt.Fprintln(w, string(body))
 		return nil
 	}
-	if len(payload.Scores) == 0 {
-		fmt.Fprintln(w, "No evaluation scores recorded.")
-		return nil
-	}
-	out := &output.Writer{Out: w, Err: os.Stderr}
-	rows := make([][]string, 0, len(payload.Scores))
+
+	filtered := make([]map[string]interface{}, 0, len(payload.Scores))
+	belowThreshold := false
 	for _, s := range payload.Scores {
-		rows = append(rows, []string{
-			strVal(s, "criteria_id"),
-			strVal(s, "avg_score"),
-			strVal(s, "run_count"),
-		})
+		if opts.MinAvg != nil {
+			avg, ok := evalFloatVal(s, "avg_score")
+			if !ok || avg < *opts.MinAvg {
+				continue
+			}
+		}
+		if opts.MinRuns > 0 {
+			rc, ok := evalFloatVal(s, "run_count")
+			if !ok || int(rc) < opts.MinRuns {
+				continue
+			}
+		}
+		if opts.FailBelow != nil {
+			if avg, ok := evalFloatVal(s, "avg_score"); ok && avg < *opts.FailBelow {
+				belowThreshold = true
+			}
+		}
+		filtered = append(filtered, s)
 	}
-	out.PrintTable([]string{"CRITERIA ID", "AVG SCORE", "RUNS"}, rows)
+
+	out := &output.Writer{Out: w, Err: os.Stderr}
+	if opts.AsJSON {
+		if err := out.PrintJSON(map[string]interface{}{"scores": filtered}); err != nil {
+			return err
+		}
+	} else if len(filtered) == 0 {
+		fmt.Fprintln(w, "No evaluation scores recorded.")
+	} else {
+		rows := make([][]string, 0, len(filtered))
+		for _, s := range filtered {
+			rows = append(rows, []string{
+				strVal(s, "criteria_id"),
+				strVal(s, "avg_score"),
+				strVal(s, "run_count"),
+			})
+		}
+		out.PrintTable([]string{"CRITERIA ID", "AVG SCORE", "RUNS"}, rows)
+	}
+
+	if belowThreshold {
+		return errEvalScoreBelowThreshold
+	}
 	return nil
 }
 
