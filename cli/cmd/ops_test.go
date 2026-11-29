@@ -330,3 +330,53 @@ func TestHealthAlertsThresholdAndAgentsSort(t *testing.T) {
 		t.Fatalf("expected only beta with errors=1, got %+v", errParsed.Agents)
 	}
 }
+
+func TestAlertsListExitCodeAndRulesLimit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/alerts":
+			_, _ = w.Write([]byte(`{"alerts":[{"id":"al-9","agent_name":"coder","metric":"latency","severity":"high","resolved":false,"message":"Slow tool"}],"total":1}`))
+		case "/api/alert-rules":
+			_, _ = w.Write([]byte(`{"rules":[{"id":"r1","name":"Rule 1","agent_name":"a","metric":"cost","operator":"gt","threshold":1,"mode":"abs","enabled":true},{"id":"r2","name":"Rule 2","agent_name":"b","metric":"latency","operator":"gt","threshold":2,"mode":"abs","enabled":true}]}`))
+		default:
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	var passBuf bytes.Buffer
+	if err := writeAlertsListWithOptions(&passBuf, "", "critical", false, 50, 0, true, true); err != nil {
+		t.Fatalf("expected 0 matching critical alerts to pass with exit-code: %v", err)
+	}
+
+	var failBuf bytes.Buffer
+	err := writeAlertsListWithOptions(&failBuf, "", "high", false, 50, 0, true, true)
+	if err == nil {
+		t.Fatal("expected error when --exit-code is set and alerts match")
+	}
+	if !strings.Contains(failBuf.String(), `"al-9"`) {
+		t.Fatalf("expected matching alert JSON printed before returning error:\n%s", failBuf.String())
+	}
+
+	var negLimit bytes.Buffer
+	if err := writeAlertRulesWithLimit(&negLimit, "", "", false, -1, false); err == nil {
+		t.Fatal("expected error for negative --limit")
+	}
+
+	var limitedBuf bytes.Buffer
+	if err := writeAlertRulesWithLimit(&limitedBuf, "", "", false, 1, true); err != nil {
+		t.Fatalf("alerts rules --limit 1 failed: %v", err)
+	}
+	var rulesParsed struct {
+		Rules []map[string]interface{} `json:"rules"`
+		Total int                      `json:"total"`
+	}
+	if err := json.Unmarshal(limitedBuf.Bytes(), &rulesParsed); err != nil {
+		t.Fatal(err)
+	}
+	if rulesParsed.Total != 1 || len(rulesParsed.Rules) != 1 || rulesParsed.Rules[0]["id"] != "r1" {
+		t.Fatalf("unexpected rules --limit 1 payload: %+v", rulesParsed)
+	}
+}

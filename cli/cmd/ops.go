@@ -20,6 +20,7 @@ import (
 var (
 	errServerUnhealthy          = errors.New("agentlens server is unhealthy")
 	errUnresolvedAlertsExceeded = errors.New("unresolved alerts exceeded threshold")
+	errTriggeredAlertsFound     = errors.New("matching alerts found")
 )
 
 func doJSONRequest(method, path string, params url.Values, body interface{}) ([]byte, error) {
@@ -343,9 +344,11 @@ var (
 	alertsListLimit            int
 	alertsListOffset           int
 	alertsListJSON             bool
+	alertsListExitCode         bool
 	alertsRulesAgent           string
 	alertsRulesMetric          string
 	alertsRulesOnlyEnabled     bool
+	alertsRulesLimit           int
 	alertsRulesJSON            bool
 	alertsSummaryJSON          bool
 	alertsSummaryMaxUnresolved int
@@ -357,7 +360,7 @@ var alertsListCmd = &cobra.Command{
 	Short: "List triggered alert events",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writeAlertsList(
+		return writeAlertsListWithOptions(
 			os.Stdout,
 			alertsListAgent,
 			alertsListSeverity,
@@ -365,6 +368,7 @@ var alertsListCmd = &cobra.Command{
 			alertsListLimit,
 			alertsListOffset,
 			alertsListJSON,
+			alertsListExitCode,
 		)
 	},
 }
@@ -374,11 +378,12 @@ var alertsRulesCmd = &cobra.Command{
 	Short: "List configured alert rules",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writeAlertRules(
+		return writeAlertRulesWithLimit(
 			os.Stdout,
 			alertsRulesAgent,
 			alertsRulesMetric,
 			alertsRulesOnlyEnabled,
+			alertsRulesLimit,
 			alertsRulesJSON,
 		)
 	},
@@ -414,10 +419,12 @@ func init() {
 	alertsListCmd.Flags().IntVar(&alertsListLimit, "limit", 50, "Maximum number of alerts")
 	alertsListCmd.Flags().IntVar(&alertsListOffset, "offset", 0, "Offset into alert results")
 	alertsListCmd.Flags().BoolVar(&alertsListJSON, "json", false, "Output raw JSON")
+	alertsListCmd.Flags().BoolVar(&alertsListExitCode, "exit-code", false, "Exit non-zero if one or more matching alerts exist")
 
 	alertsRulesCmd.Flags().StringVar(&alertsRulesAgent, "agent", "", "Filter rules by agent name")
 	alertsRulesCmd.Flags().StringVar(&alertsRulesMetric, "metric", "", "Filter rules by metric (cost, error_rate, latency, missing_span)")
 	alertsRulesCmd.Flags().BoolVar(&alertsRulesOnlyEnabled, "only-enabled", false, "Only show enabled alert rules")
+	alertsRulesCmd.Flags().IntVar(&alertsRulesLimit, "limit", 0, "Maximum number of alert rules to display (0 = all)")
 	alertsRulesCmd.Flags().BoolVar(&alertsRulesJSON, "json", false, "Output raw JSON")
 	alertsSummaryCmd.Flags().BoolVar(&alertsSummaryJSON, "json", false, "Output raw JSON")
 	alertsSummaryCmd.Flags().IntVar(&alertsSummaryMaxUnresolved, "max-unresolved", -1, "Fail with exit code 1 if unresolved alerts exceed threshold (-1 disables)")
@@ -430,6 +437,10 @@ func init() {
 }
 
 func writeAlertsList(w io.Writer, agent, severity string, unresolvedOnly bool, limit, offset int, asJSON bool) error {
+	return writeAlertsListWithOptions(w, agent, severity, unresolvedOnly, limit, offset, asJSON, false)
+}
+
+func writeAlertsListWithOptions(w io.Writer, agent, severity string, unresolvedOnly bool, limit, offset int, asJSON, exitCode bool) error {
 	params := url.Values{}
 	if agent != "" {
 		params.Set("agent_name", agent)
@@ -448,7 +459,7 @@ func writeAlertsList(w io.Writer, agent, severity string, unresolvedOnly bool, l
 		return err
 	}
 	severityFilter := strings.TrimSpace(severity)
-	if asJSON && severityFilter == "" {
+	if asJSON && severityFilter == "" && !exitCode {
 		return printRawJSON(w, body)
 	}
 	var payload struct {
@@ -457,6 +468,9 @@ func writeAlertsList(w io.Writer, agent, severity string, unresolvedOnly bool, l
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
 		fmt.Fprintln(w, string(body))
+		if exitCode {
+			return fmt.Errorf("%w: invalid alerts payload", errTriggeredAlertsFound)
+		}
 		return nil
 	}
 	filtered := payload.Alerts
@@ -470,10 +484,22 @@ func writeAlertsList(w io.Writer, agent, severity string, unresolvedOnly bool, l
 	}
 	out := &output.Writer{Out: w, Err: os.Stderr}
 	if asJSON {
-		return out.PrintJSON(map[string]interface{}{
-			"alerts": filtered,
-			"total":  len(filtered),
-		})
+		if severityFilter == "" {
+			if err := printRawJSON(w, body); err != nil {
+				return err
+			}
+		} else {
+			if err := out.PrintJSON(map[string]interface{}{
+				"alerts": filtered,
+				"total":  len(filtered),
+			}); err != nil {
+				return err
+			}
+		}
+		if exitCode && len(filtered) > 0 {
+			return fmt.Errorf("%w (%d alert(s))", errTriggeredAlertsFound, len(filtered))
+		}
+		return nil
 	}
 	if len(filtered) == 0 {
 		fmt.Fprintln(w, "No alerts found.")
@@ -491,10 +517,20 @@ func writeAlertsList(w io.Writer, agent, severity string, unresolvedOnly bool, l
 		})
 	}
 	out.PrintTable([]string{"ID", "AGENT", "METRIC", "SEVERITY", "RESOLVED", "MESSAGE"}, rows)
+	if exitCode {
+		return fmt.Errorf("%w (%d alert(s))", errTriggeredAlertsFound, len(filtered))
+	}
 	return nil
 }
 
 func writeAlertRules(w io.Writer, agent, metric string, onlyEnabled bool, asJSON bool) error {
+	return writeAlertRulesWithLimit(w, agent, metric, onlyEnabled, 0, asJSON)
+}
+
+func writeAlertRulesWithLimit(w io.Writer, agent, metric string, onlyEnabled bool, limit int, asJSON bool) error {
+	if limit < 0 {
+		return fmt.Errorf("--limit must be non-negative, got %d", limit)
+	}
 	params := url.Values{}
 	if agent != "" {
 		params.Set("agent_name", agent)
@@ -509,7 +545,7 @@ func writeAlertRules(w io.Writer, agent, metric string, onlyEnabled bool, asJSON
 	if err != nil {
 		return err
 	}
-	if asJSON {
+	if asJSON && limit == 0 {
 		return printRawJSON(w, body)
 	}
 	var payload struct {
@@ -519,13 +555,23 @@ func writeAlertRules(w io.Writer, agent, metric string, onlyEnabled bool, asJSON
 		fmt.Fprintln(w, string(body))
 		return nil
 	}
-	if len(payload.Rules) == 0 {
+	rulesSlice := payload.Rules
+	if limit > 0 && len(rulesSlice) > limit {
+		rulesSlice = rulesSlice[:limit]
+	}
+	out := &output.Writer{Out: w, Err: os.Stderr}
+	if asJSON {
+		return out.PrintJSON(map[string]interface{}{
+			"rules": rulesSlice,
+			"total": len(rulesSlice),
+		})
+	}
+	if len(rulesSlice) == 0 {
 		fmt.Fprintln(w, "No alert rules configured.")
 		return nil
 	}
-	out := &output.Writer{Out: w, Err: os.Stderr}
-	rows := make([][]string, 0, len(payload.Rules))
-	for _, r := range payload.Rules {
+	rows := make([][]string, 0, len(rulesSlice))
+	for _, r := range rulesSlice {
 		agentCol := strVal(r, "agent_name")
 		if agentCol == "" {
 			agentCol = "*"
