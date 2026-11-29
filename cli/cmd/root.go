@@ -11,7 +11,7 @@ import (
 	"github.com/tranhoangtu-it/agentlens/cli/internal/api"
 )
 
-const version = "0.1.0"
+const version = "1.3.0"
 
 // Config holds the persisted user configuration.
 type Config struct {
@@ -37,6 +37,10 @@ func init() {
 	rootCmd.AddCommand(tracesCmd)
 	rootCmd.AddCommand(pushCmd)
 	rootCmd.AddCommand(configCmd)
+	rootCmd.AddCommand(healthCmd)
+	rootCmd.AddCommand(agentsCmd)
+	rootCmd.AddCommand(alertsCmd)
+	rootCmd.AddCommand(autopsyCmd)
 }
 
 // configPath returns the path to ~/.agentlens/config.json.

@@ -69,6 +69,25 @@ agentlens traces diff <id1> <id2> --json
 
 Calls `GET /api/traces/compare?left=<id1>&right=<id2>` and prints the result.
 
+### Critical-path & OTLP trace export
+
+```bash
+agentlens traces critical-path <trace-id> [--json]
+agentlens traces export <trace-id> [-o trace.otlp.json]
+```
+
+### Health, agents, alerts & AI autopsy
+
+```bash
+agentlens health [--json]
+agentlens agents [--json]
+agentlens alerts list [--agent=my-agent] [--unresolved] [--json]
+agentlens alerts rules [--json]
+agentlens alerts summary [--json]
+agentlens alerts resolve <alert-id> [--json]
+agentlens autopsy <trace-id> [--run --provider openai --model o4-mini | --delete] [--json]
+```
+
 ### Push a trace
 
 ```bash

@@ -113,6 +113,62 @@ func (c *Client) setAuthHeader(req *http.Request) {
 	}
 }
 
+// Patch performs an authenticated PATCH request, optionally JSON-encoding body.
+func (c *Client) Patch(path string, body interface{}) (*http.Response, error) {
+	var reader io.Reader
+	if body != nil {
+		var buf bytes.Buffer
+		if err := json.NewEncoder(&buf).Encode(body); err != nil {
+			return nil, fmt.Errorf("encoding request body: %w", err)
+		}
+		reader = &buf
+	}
+
+	req, err := http.NewRequest(http.MethodPatch, c.BaseURL+path, reader)
+	if err != nil {
+		return nil, fmt.Errorf("building PATCH request: %w", err)
+	}
+
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	c.setAuthHeader(req)
+
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("PATCH %s: %w", path, err)
+	}
+
+	if err := checkStatus(resp); err != nil {
+		resp.Body.Close()
+		return nil, err
+	}
+
+	return resp, nil
+}
+
+// Delete performs an authenticated DELETE request.
+func (c *Client) Delete(path string) (*http.Response, error) {
+	req, err := http.NewRequest(http.MethodDelete, c.BaseURL+path, nil)
+	if err != nil {
+		return nil, fmt.Errorf("building DELETE request: %w", err)
+	}
+
+	c.setAuthHeader(req)
+
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("DELETE %s: %w", path, err)
+	}
+
+	if err := checkStatus(resp); err != nil {
+		resp.Body.Close()
+		return nil, err
+	}
+
+	return resp, nil
+}
+
 // checkStatus returns an error for non-2xx HTTP responses.
 func checkStatus(resp *http.Response) error {
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
