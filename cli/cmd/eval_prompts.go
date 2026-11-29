@@ -35,13 +35,15 @@ var (
 	evalCriteriaOnlyEnabled bool
 	evalCriteriaJSON        bool
 
-	evalRunsCriteria string
-	evalRunsTrace    string
-	evalRunsModel    string
-	evalRunsMinScore float64
-	evalRunsMaxScore float64
-	evalRunsLimit    int
-	evalRunsJSON     bool
+	evalRunsCriteria  string
+	evalRunsTrace     string
+	evalRunsModel     string
+	evalRunsMinScore  float64
+	evalRunsMaxScore  float64
+	evalRunsLimit     int
+	evalRunsSort      string
+	evalRunsFailBelow float64
+	evalRunsJSON      bool
 
 	evalScoresCriteria  string
 	evalScoresMinAvg    float64
@@ -76,6 +78,7 @@ var evalRunsCmd = &cobra.Command{
 			TraceID:    evalRunsTrace,
 			Model:      evalRunsModel,
 			Limit:      evalRunsLimit,
+			Sort:       evalRunsSort,
 			AsJSON:     evalRunsJSON,
 		}
 		if cmd.Flags().Changed("min-score") {
@@ -85,6 +88,10 @@ var evalRunsCmd = &cobra.Command{
 		if cmd.Flags().Changed("max-score") {
 			v := evalRunsMaxScore
 			opts.MaxScore = &v
+		}
+		if cmd.Flags().Changed("fail-below") {
+			v := evalRunsFailBelow
+			opts.FailBelow = &v
 		}
 		return writeEvalRunsWithOptions(os.Stdout, opts)
 	},
@@ -182,6 +189,8 @@ func init() {
 	evalRunsCmd.Flags().Float64Var(&evalRunsMinScore, "min-score", 0, "Minimum score (inclusive)")
 	evalRunsCmd.Flags().Float64Var(&evalRunsMaxScore, "max-score", 0, "Maximum score (inclusive)")
 	evalRunsCmd.Flags().IntVar(&evalRunsLimit, "limit", 50, "Maximum number of runs")
+	evalRunsCmd.Flags().StringVar(&evalRunsSort, "sort", "", "Sort runs by: score or created")
+	evalRunsCmd.Flags().Float64Var(&evalRunsFailBelow, "fail-below", 0, "Exit non-zero if any matching run score is below threshold")
 	evalRunsCmd.Flags().BoolVar(&evalRunsJSON, "json", false, "Output raw JSON")
 
 	evalScoresCmd.Flags().StringVar(&evalScoresCriteria, "criteria", "", "Filter by criteria ID")
@@ -314,7 +323,22 @@ type evalRunsOptions struct {
 	MinScore   *float64
 	MaxScore   *float64
 	Limit      int
+	Sort       string
+	FailBelow  *float64
 	AsJSON     bool
+}
+
+func normalizeEvalSortField(raw string, allowed ...string) (string, error) {
+	field := strings.ToLower(strings.TrimSpace(raw))
+	if field == "" {
+		return "", nil
+	}
+	for _, okVal := range allowed {
+		if field == okVal {
+			return field, nil
+		}
+	}
+	return "", fmt.Errorf("invalid --sort %q (want %s)", raw, strings.Join(allowed, ", "))
 }
 
 func writeEvalRuns(w io.Writer, criteriaID, traceID string, limit int, asJSON bool) error {
@@ -333,8 +357,15 @@ func writeEvalRunsWithOptions(w io.Writer, opts evalRunsOptions) error {
 	if opts.MaxScore != nil && (math.IsNaN(*opts.MaxScore) || math.IsInf(*opts.MaxScore, 0)) {
 		return fmt.Errorf("--max-score must be a finite number")
 	}
+	if opts.FailBelow != nil && (math.IsNaN(*opts.FailBelow) || math.IsInf(*opts.FailBelow, 0)) {
+		return fmt.Errorf("--fail-below must be a finite number")
+	}
 	if opts.MinScore != nil && opts.MaxScore != nil && *opts.MinScore > *opts.MaxScore {
 		return fmt.Errorf("--min-score (%.2f) must be <= --max-score (%.2f)", *opts.MinScore, *opts.MaxScore)
+	}
+	sortField, err := normalizeEvalSortField(opts.Sort, "score", "created")
+	if err != nil {
+		return err
 	}
 
 	params := url.Values{}
@@ -360,19 +391,20 @@ func writeEvalRunsWithOptions(w io.Writer, opts evalRunsOptions) error {
 	if err != nil {
 		return err
 	}
-	if opts.AsJSON {
-		return printRawJSON(w, body)
-	}
 	var payload struct {
 		Runs  []map[string]interface{} `json:"runs"`
 		Total int                      `json:"total"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
+		if opts.AsJSON {
+			return printRawJSON(w, body)
+		}
 		fmt.Fprintln(w, string(body))
 		return nil
 	}
 	wantModel := strings.ToLower(strings.TrimSpace(opts.Model))
 	runs := make([]map[string]interface{}, 0, len(payload.Runs))
+	belowThreshold := false
 	for _, r := range payload.Runs {
 		if wantModel != "" {
 			rm := strings.ToLower(strVal(r, "llm_model"))
@@ -383,9 +415,9 @@ func writeEvalRunsWithOptions(w io.Writer, opts evalRunsOptions) error {
 				continue
 			}
 		}
+		sc, hasScore := evalFloatVal(r, "score")
 		if opts.MinScore != nil || opts.MaxScore != nil {
-			sc, ok := evalFloatVal(r, "score")
-			if !ok {
+			if !hasScore {
 				continue
 			}
 			if opts.MinScore != nil && sc < *opts.MinScore {
@@ -395,26 +427,57 @@ func writeEvalRunsWithOptions(w io.Writer, opts evalRunsOptions) error {
 				continue
 			}
 		}
+		if opts.FailBelow != nil && hasScore && sc < *opts.FailBelow {
+			belowThreshold = true
+		}
 		runs = append(runs, r)
 	}
-	if len(runs) == 0 {
-		fmt.Fprintln(w, "No evaluation runs found.")
-		return nil
-	}
-	out := &output.Writer{Out: w, Err: os.Stderr}
-	rows := make([][]string, 0, len(runs))
-	for _, r := range runs {
-		rows = append(rows, []string{
-			strVal(r, "id"),
-			strVal(r, "criteria_id"),
-			strVal(r, "trace_id"),
-			strVal(r, "score"),
-			strVal(r, "llm_model"),
-			formatTime(strVal(r, "created_at")),
+	if sortField != "" {
+		sort.SliceStable(runs, func(i, j int) bool {
+			idI := strVal(runs[i], "id")
+			idJ := strVal(runs[j], "id")
+			switch sortField {
+			case "score":
+				sI, _ := evalFloatVal(runs[i], "score")
+				sJ, _ := evalFloatVal(runs[j], "score")
+				if sI != sJ {
+					return sI > sJ
+				}
+			case "created":
+				cI := strVal(runs[i], "created_at")
+				cJ := strVal(runs[j], "created_at")
+				if cI != cJ {
+					return cI > cJ
+				}
+			}
+			return idI < idJ
 		})
 	}
-	out.PrintTable([]string{"ID", "CRITERIA", "TRACE", "SCORE", "MODEL", "CREATED"}, rows)
-	fmt.Fprintf(w, "\nTotal: %d\n", payload.Total)
+	out := &output.Writer{Out: w, Err: os.Stderr}
+	if opts.AsJSON {
+		if err := out.PrintJSON(map[string]interface{}{"runs": runs, "total": len(runs)}); err != nil {
+			return err
+		}
+	} else if len(runs) == 0 {
+		fmt.Fprintln(w, "No evaluation runs found.")
+	} else {
+		rows := make([][]string, 0, len(runs))
+		for _, r := range runs {
+			rows = append(rows, []string{
+				strVal(r, "id"),
+				strVal(r, "criteria_id"),
+				strVal(r, "trace_id"),
+				strVal(r, "score"),
+				strVal(r, "llm_model"),
+				formatTime(strVal(r, "created_at")),
+			})
+		}
+		out.PrintTable([]string{"ID", "CRITERIA", "TRACE", "SCORE", "MODEL", "CREATED"}, rows)
+		fmt.Fprintf(w, "\nTotal: %d\n", payload.Total)
+	}
+	if belowThreshold {
+		return errEvalScoreBelowThreshold
+	}
 	return nil
 }
 
@@ -436,13 +499,7 @@ func writeEvalScores(w io.Writer, criteriaID string, asJSON bool) error {
 }
 
 func normalizeEvalScoresSort(raw string) (string, error) {
-	field := strings.ToLower(strings.TrimSpace(raw))
-	switch field {
-	case "", "score", "runs", "id":
-		return field, nil
-	default:
-		return "", fmt.Errorf("invalid --sort %q (want score, runs, or id)", raw)
-	}
+	return normalizeEvalSortField(raw, "score", "runs", "id")
 }
 
 func writeEvalScoresWithOptions(w io.Writer, opts evalScoresOptions) error {

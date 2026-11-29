@@ -378,3 +378,56 @@ func TestEvalScoresSortAndLimit(t *testing.T) {
 		t.Fatalf("expected alphabetical criteria_id order, got %+v", doc.Scores)
 	}
 }
+
+func TestEvalRunsSortJSONAndFailBelowGate(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/eval/runs" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"runs":[
+			{"id":"run-old","criteria_id":"cr-1","trace_id":"tr-1","score":3.2,"llm_model":"gpt-4o","created_at":"2026-11-28T10:00:00Z"},
+			{"id":"run-new","criteria_id":"cr-1","trace_id":"tr-2","score":4.9,"llm_model":"gpt-4o","created_at":"2026-11-29T12:00:00Z"},
+			{"id":"run-mid","criteria_id":"cr-1","trace_id":"tr-3","score":4.1,"llm_model":"claude-sonnet","created_at":"2026-11-29T08:00:00Z"}
+		],"total":3}`))
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	if err := writeEvalRunsWithOptions(&bytes.Buffer{}, evalRunsOptions{Sort: "bogus"}); err == nil {
+		t.Fatal("expected error for invalid --sort")
+	}
+
+	var jsonBuf bytes.Buffer
+	if err := writeEvalRunsWithOptions(&jsonBuf, evalRunsOptions{
+		Model:  "gpt-4o",
+		Sort:   "score",
+		AsJSON: true,
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var doc struct {
+		Runs  []map[string]interface{} `json:"runs"`
+		Total int                      `json:"total"`
+	}
+	if err := json.Unmarshal(jsonBuf.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Total != 2 || len(doc.Runs) != 2 || doc.Runs[0]["id"] != "run-new" || doc.Runs[1]["id"] != "run-old" {
+		t.Fatalf("expected [run-new, run-old] sorted by score desc after model filter, got %+v", doc)
+	}
+
+	failBelow := 3.5
+	var gateBuf bytes.Buffer
+	err := writeEvalRunsWithOptions(&gateBuf, evalRunsOptions{
+		Model:     "gpt-4o",
+		Sort:      "created",
+		FailBelow: &failBelow,
+	})
+	if !errors.Is(err, errEvalScoreBelowThreshold) {
+		t.Fatalf("expected errEvalScoreBelowThreshold, got %v", err)
+	}
+	if !strings.Contains(gateBuf.String(), "run-old") || strings.Contains(gateBuf.String(), "run-mid") {
+		t.Fatalf("expected filtered runs table before fail-below exit, got:\n%s", gateBuf.String())
+	}
+}
