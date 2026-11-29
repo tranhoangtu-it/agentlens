@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/tranhoangtu-it/agentlens/cli/internal/output"
@@ -93,27 +95,31 @@ func writeHealth(w io.Writer, asJSON bool) error {
 
 // ---- agents -----------------------------------------------------------------
 
-var agentsJSON bool
+var (
+	agentsStats bool
+	agentsJSON  bool
+)
 
 var agentsCmd = &cobra.Command{
 	Use:   "agents",
-	Short: "List distinct registered agent names",
+	Short: "List distinct registered agent names and optional rolled-up metrics",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writeAgents(os.Stdout, agentsJSON)
+		return writeAgents(os.Stdout, agentsStats, agentsJSON)
 	},
 }
 
 func init() {
+	agentsCmd.Flags().BoolVar(&agentsStats, "stats", false, "Include trace count, error count, cost, and average duration per agent")
 	agentsCmd.Flags().BoolVar(&agentsJSON, "json", false, "Output raw JSON")
 }
 
-func writeAgents(w io.Writer, asJSON bool) error {
+func writeAgents(w io.Writer, withStats bool, asJSON bool) error {
 	body, err := doJSONRequest(http.MethodGet, "/api/agents", nil, nil)
 	if err != nil {
 		return err
 	}
-	if asJSON {
+	if !withStats && asJSON {
 		return printRawJSON(w, body)
 	}
 	var payload struct {
@@ -123,16 +129,72 @@ func writeAgents(w io.Writer, asJSON bool) error {
 		fmt.Fprintln(w, string(body))
 		return nil
 	}
-	if len(payload.Agents) == 0 {
+	if !withStats {
+		if len(payload.Agents) == 0 {
+			fmt.Fprintln(w, "No agents recorded.")
+			return nil
+		}
+		out := &output.Writer{Out: w, Err: os.Stderr}
+		rows := make([][]string, 0, len(payload.Agents))
+		for i, name := range payload.Agents {
+			rows = append(rows, []string{strconv.Itoa(i + 1), name})
+		}
+		out.PrintTable([]string{"#", "AGENT"}, rows)
+		return nil
+	}
+
+	params := url.Values{}
+	params.Set("limit", "200")
+	traceBody, err := doJSONRequest(http.MethodGet, "/api/traces", params, nil)
+	if err != nil {
+		return err
+	}
+	records, total, err := decodeTraceList(traceBody)
+	if err != nil {
+		return err
+	}
+	stats := computeTraceStats(records, total)
+	byName := make(map[string]AgentStats, len(stats.Agents)+len(payload.Agents))
+	for _, a := range stats.Agents {
+		byName[a.AgentName] = a
+	}
+	for _, name := range payload.Agents {
+		if _, exists := byName[name]; !exists {
+			byName[name] = AgentStats{AgentName: name}
+		}
+	}
+
+	merged := make([]AgentStats, 0, len(byName))
+	for _, entry := range byName {
+		merged = append(merged, entry)
+	}
+	sort.Slice(merged, func(i, j int) bool {
+		if merged[i].Traces != merged[j].Traces {
+			return merged[i].Traces > merged[j].Traces
+		}
+		return merged[i].AgentName < merged[j].AgentName
+	})
+
+	out := &output.Writer{Out: w, Err: os.Stderr}
+	if asJSON {
+		return out.PrintJSON(map[string]interface{}{"agents": merged})
+	}
+	if len(merged) == 0 {
 		fmt.Fprintln(w, "No agents recorded.")
 		return nil
 	}
-	out := &output.Writer{Out: w, Err: os.Stderr}
-	rows := make([][]string, 0, len(payload.Agents))
-	for i, name := range payload.Agents {
-		rows = append(rows, []string{strconv.Itoa(i + 1), name})
+	rows := make([][]string, 0, len(merged))
+	for i, a := range merged {
+		rows = append(rows, []string{
+			strconv.Itoa(i + 1),
+			output.Truncate(a.AgentName, 28),
+			strconv.Itoa(a.Traces),
+			strconv.Itoa(a.Errors),
+			fmt.Sprintf("$%.6f", a.TotalCostUSD),
+			fmt.Sprintf("%.0fms", a.AvgDurationMs),
+		})
 	}
-	out.PrintTable([]string{"#", "AGENT"}, rows)
+	out.PrintTable([]string{"#", "AGENT", "TRACES", "ERRORS", "TOTAL COST", "AVG DURATION"}, rows)
 	return nil
 }
 
@@ -144,13 +206,18 @@ var alertsCmd = &cobra.Command{
 }
 
 var (
-	alertsListAgent      string
-	alertsListUnresolved bool
-	alertsListLimit      int
-	alertsListJSON       bool
-	alertsRulesJSON      bool
-	alertsSummaryJSON    bool
-	alertsResolveJSON    bool
+	alertsListAgent        string
+	alertsListSeverity     string
+	alertsListUnresolved   bool
+	alertsListLimit        int
+	alertsListOffset       int
+	alertsListJSON         bool
+	alertsRulesAgent       string
+	alertsRulesMetric      string
+	alertsRulesOnlyEnabled bool
+	alertsRulesJSON        bool
+	alertsSummaryJSON      bool
+	alertsResolveJSON      bool
 )
 
 var alertsListCmd = &cobra.Command{
@@ -158,7 +225,15 @@ var alertsListCmd = &cobra.Command{
 	Short: "List triggered alert events",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writeAlertsList(os.Stdout, alertsListAgent, alertsListUnresolved, alertsListLimit, alertsListJSON)
+		return writeAlertsList(
+			os.Stdout,
+			alertsListAgent,
+			alertsListSeverity,
+			alertsListUnresolved,
+			alertsListLimit,
+			alertsListOffset,
+			alertsListJSON,
+		)
 	},
 }
 
@@ -167,7 +242,13 @@ var alertsRulesCmd = &cobra.Command{
 	Short: "List configured alert rules",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writeAlertRules(os.Stdout, alertsRulesJSON)
+		return writeAlertRules(
+			os.Stdout,
+			alertsRulesAgent,
+			alertsRulesMetric,
+			alertsRulesOnlyEnabled,
+			alertsRulesJSON,
+		)
 	},
 }
 
@@ -191,10 +272,15 @@ var alertsResolveCmd = &cobra.Command{
 
 func init() {
 	alertsListCmd.Flags().StringVar(&alertsListAgent, "agent", "", "Filter by agent name")
+	alertsListCmd.Flags().StringVar(&alertsListSeverity, "severity", "", "Filter alerts by severity (case-insensitive)")
 	alertsListCmd.Flags().BoolVar(&alertsListUnresolved, "unresolved", false, "Only show unresolved alerts")
 	alertsListCmd.Flags().IntVar(&alertsListLimit, "limit", 50, "Maximum number of alerts")
+	alertsListCmd.Flags().IntVar(&alertsListOffset, "offset", 0, "Offset into alert results")
 	alertsListCmd.Flags().BoolVar(&alertsListJSON, "json", false, "Output raw JSON")
 
+	alertsRulesCmd.Flags().StringVar(&alertsRulesAgent, "agent", "", "Filter rules by agent name")
+	alertsRulesCmd.Flags().StringVar(&alertsRulesMetric, "metric", "", "Filter rules by metric (cost, error_rate, latency, missing_span)")
+	alertsRulesCmd.Flags().BoolVar(&alertsRulesOnlyEnabled, "only-enabled", false, "Only show enabled alert rules")
 	alertsRulesCmd.Flags().BoolVar(&alertsRulesJSON, "json", false, "Output raw JSON")
 	alertsSummaryCmd.Flags().BoolVar(&alertsSummaryJSON, "json", false, "Output raw JSON")
 	alertsResolveCmd.Flags().BoolVar(&alertsResolveJSON, "json", false, "Output raw JSON")
@@ -205,7 +291,7 @@ func init() {
 	alertsCmd.AddCommand(alertsResolveCmd)
 }
 
-func writeAlertsList(w io.Writer, agent string, unresolvedOnly bool, limit int, asJSON bool) error {
+func writeAlertsList(w io.Writer, agent, severity string, unresolvedOnly bool, limit, offset int, asJSON bool) error {
 	params := url.Values{}
 	if agent != "" {
 		params.Set("agent_name", agent)
@@ -216,11 +302,15 @@ func writeAlertsList(w io.Writer, agent string, unresolvedOnly bool, limit int, 
 	if limit > 0 {
 		params.Set("limit", strconv.Itoa(limit))
 	}
+	if offset > 0 {
+		params.Set("offset", strconv.Itoa(offset))
+	}
 	body, err := doJSONRequest(http.MethodGet, "/api/alerts", params, nil)
 	if err != nil {
 		return err
 	}
-	if asJSON {
+	severityFilter := strings.TrimSpace(severity)
+	if asJSON && severityFilter == "" {
 		return printRawJSON(w, body)
 	}
 	var payload struct {
@@ -231,13 +321,28 @@ func writeAlertsList(w io.Writer, agent string, unresolvedOnly bool, limit int, 
 		fmt.Fprintln(w, string(body))
 		return nil
 	}
-	if len(payload.Alerts) == 0 {
+	filtered := payload.Alerts
+	if severityFilter != "" {
+		filtered = make([]map[string]interface{}, 0, len(payload.Alerts))
+		for _, a := range payload.Alerts {
+			if strings.EqualFold(strVal(a, "severity"), severityFilter) {
+				filtered = append(filtered, a)
+			}
+		}
+	}
+	out := &output.Writer{Out: w, Err: os.Stderr}
+	if asJSON {
+		return out.PrintJSON(map[string]interface{}{
+			"alerts": filtered,
+			"total":  len(filtered),
+		})
+	}
+	if len(filtered) == 0 {
 		fmt.Fprintln(w, "No alerts found.")
 		return nil
 	}
-	out := &output.Writer{Out: w, Err: os.Stderr}
-	rows := make([][]string, 0, len(payload.Alerts))
-	for _, a := range payload.Alerts {
+	rows := make([][]string, 0, len(filtered))
+	for _, a := range filtered {
 		rows = append(rows, []string{
 			strVal(a, "id"),
 			strVal(a, "agent_name"),
@@ -251,8 +356,18 @@ func writeAlertsList(w io.Writer, agent string, unresolvedOnly bool, limit int, 
 	return nil
 }
 
-func writeAlertRules(w io.Writer, asJSON bool) error {
-	body, err := doJSONRequest(http.MethodGet, "/api/alert-rules", nil, nil)
+func writeAlertRules(w io.Writer, agent, metric string, onlyEnabled bool, asJSON bool) error {
+	params := url.Values{}
+	if agent != "" {
+		params.Set("agent_name", agent)
+	}
+	if metric != "" {
+		params.Set("metric", metric)
+	}
+	if onlyEnabled {
+		params.Set("enabled", "true")
+	}
+	body, err := doJSONRequest(http.MethodGet, "/api/alert-rules", params, nil)
 	if err != nil {
 		return err
 	}
@@ -273,16 +388,22 @@ func writeAlertRules(w io.Writer, asJSON bool) error {
 	out := &output.Writer{Out: w, Err: os.Stderr}
 	rows := make([][]string, 0, len(payload.Rules))
 	for _, r := range payload.Rules {
+		agentCol := strVal(r, "agent_name")
+		if agentCol == "" {
+			agentCol = "*"
+		}
 		rows = append(rows, []string{
 			strVal(r, "id"),
 			strVal(r, "name"),
+			agentCol,
 			strVal(r, "metric"),
 			strVal(r, "operator"),
 			strVal(r, "threshold"),
+			strVal(r, "mode"),
 			strVal(r, "enabled"),
 		})
 	}
-	out.PrintTable([]string{"ID", "NAME", "METRIC", "OP", "THRESHOLD", "ENABLED"}, rows)
+	out.PrintTable([]string{"ID", "NAME", "AGENT", "METRIC", "OP", "THRESHOLD", "MODE", "ENABLED"}, rows)
 	return nil
 }
 

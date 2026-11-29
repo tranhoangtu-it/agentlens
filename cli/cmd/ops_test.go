@@ -36,7 +36,7 @@ func TestHealthAndAgentsCommands(t *testing.T) {
 	}
 
 	var agentsBuf bytes.Buffer
-	if err := writeAgents(&agentsBuf, false); err != nil {
+	if err := writeAgents(&agentsBuf, false, false); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(agentsBuf.String(), "planner") || !strings.Contains(agentsBuf.String(), "coder") {
@@ -44,7 +44,7 @@ func TestHealthAndAgentsCommands(t *testing.T) {
 	}
 
 	var agentsJSONBuf bytes.Buffer
-	if err := writeAgents(&agentsJSONBuf, true); err != nil {
+	if err := writeAgents(&agentsJSONBuf, false, true); err != nil {
 		t.Fatal(err)
 	}
 	var parsed map[string][]string
@@ -83,7 +83,7 @@ func TestAlertsAndAutopsyCommands(t *testing.T) {
 	setupTestConfig(t, srv.URL)
 
 	var listBuf bytes.Buffer
-	if err := writeAlertsList(&listBuf, "", true, 10, false); err != nil {
+	if err := writeAlertsList(&listBuf, "", "", true, 10, 0, false); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(listBuf.String(), "al-1") || !strings.Contains(listBuf.String(), "Slow tool") {
@@ -128,5 +128,82 @@ func TestAlertsAndAutopsyCommands(t *testing.T) {
 	}
 	if !strings.Contains(delAutoBuf.String(), `"deleted":true`) {
 		t.Fatalf("unexpected autopsy DELETE output:\n%s", delAutoBuf.String())
+	}
+}
+
+func TestAlertRulesFiltersAndAgentsStats(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/alert-rules":
+			if r.URL.Query().Get("agent_name") != "coder" ||
+				r.URL.Query().Get("metric") != "latency" ||
+				r.URL.Query().Get("enabled") != "true" {
+				t.Fatalf("unexpected alert-rules query: %s", r.URL.RawQuery)
+			}
+			_, _ = w.Write([]byte(`{"rules":[{"id":"rule-1","name":"High Latency","agent_name":"coder","metric":"latency","operator":"gt","threshold":2500,"mode":"absolute","enabled":true}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/alerts":
+			if r.URL.Query().Get("offset") != "2" {
+				t.Fatalf("expected offset=2, got %s", r.URL.RawQuery)
+			}
+			_, _ = w.Write([]byte(`{"alerts":[{"id":"al-1","agent_name":"coder","metric":"latency","severity":"HIGH","resolved":false,"message":"Critical spike"},{"id":"al-2","agent_name":"coder","metric":"cost","severity":"low","resolved":false,"message":"Minor cost"}],"total":2}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/agents":
+			_, _ = w.Write([]byte(`{"agents":["coder","idle-bot"]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/traces":
+			_, _ = w.Write([]byte(`{"traces":[{"id":"t1","agent_name":"coder","status":"error","duration_ms":300,"total_cost_usd":0.012}],"total":1}`))
+		default:
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	var rulesBuf bytes.Buffer
+	if err := writeAlertRules(&rulesBuf, "coder", "latency", true, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"rule-1", "High Latency", "coder", "2500", "absolute"} {
+		if !strings.Contains(rulesBuf.String(), want) {
+			t.Fatalf("missing %q in alert rules output:\n%s", want, rulesBuf.String())
+		}
+	}
+
+	var sevJSON bytes.Buffer
+	if err := writeAlertsList(&sevJSON, "", "high", false, 20, 2, true); err != nil {
+		t.Fatal(err)
+	}
+	var alertParsed struct {
+		Alerts []map[string]interface{} `json:"alerts"`
+		Total  int                      `json:"total"`
+	}
+	if err := json.Unmarshal(sevJSON.Bytes(), &alertParsed); err != nil {
+		t.Fatal(err)
+	}
+	if alertParsed.Total != 1 || len(alertParsed.Alerts) != 1 || alertParsed.Alerts[0]["id"] != "al-1" {
+		t.Fatalf("unexpected severity-filtered alerts JSON: %+v", alertParsed)
+	}
+
+	var statsTable bytes.Buffer
+	if err := writeAgents(&statsTable, true, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"coder", "idle-bot", "$0.012000", "300ms"} {
+		if !strings.Contains(statsTable.String(), want) {
+			t.Fatalf("missing %q in agents --stats table:\n%s", want, statsTable.String())
+		}
+	}
+
+	var statsJSON bytes.Buffer
+	if err := writeAgents(&statsJSON, true, true); err != nil {
+		t.Fatal(err)
+	}
+	var agentsParsed struct {
+		Agents []AgentStats `json:"agents"`
+	}
+	if err := json.Unmarshal(statsJSON.Bytes(), &agentsParsed); err != nil {
+		t.Fatal(err)
+	}
+	if len(agentsParsed.Agents) != 2 || agentsParsed.Agents[0].AgentName != "coder" || agentsParsed.Agents[1].AgentName != "idle-bot" || agentsParsed.Agents[1].Traces != 0 {
+		t.Fatalf("unexpected agents --stats JSON: %+v", agentsParsed)
 	}
 }
