@@ -660,3 +660,56 @@ func TestEvalRunsSearch(t *testing.T) {
 		t.Fatalf("expected run-2 matching gpt-4o, got %+v", doc)
 	}
 }
+
+func TestEvalRunsOrderAscAndValidation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/eval/runs" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"runs":[
+			{"id":"run-high","trace_id":"tr-1","criteria_id":"cr-1","score":4.9,"created_at":"2026-11-03T10:00:00Z"},
+			{"id":"run-mid","trace_id":"tr-2","criteria_id":"cr-1","score":3.4,"created_at":"2026-11-02T10:00:00Z"},
+			{"id":"run-low","trace_id":"tr-3","criteria_id":"cr-1","score":1.8,"created_at":"2026-11-01T10:00:00Z"}
+		]}`))
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	if err := writeEvalRunsWithOptions(&bytes.Buffer{}, evalRunsOptions{Sort: "score", Order: "sideways"}); err == nil || !strings.Contains(err.Error(), "--order") {
+		t.Fatalf("expected invalid --order error, got %v", err)
+	}
+
+	var scoreAsc bytes.Buffer
+	if err := writeEvalRunsWithOptions(&scoreAsc, evalRunsOptions{
+		Sort:   "score",
+		Order:  "asc",
+		AsJSON: true,
+	}); err != nil {
+		t.Fatalf("score asc unexpected error: %v", err)
+	}
+	var doc struct {
+		Runs []map[string]interface{} `json:"runs"`
+	}
+	if err := json.Unmarshal(scoreAsc.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Runs) != 3 || doc.Runs[0]["id"] != "run-low" || doc.Runs[2]["id"] != "run-high" {
+		t.Fatalf("expected ascending score order [run-low, run-mid, run-high], got %+v", doc.Runs)
+	}
+
+	var createdAsc bytes.Buffer
+	if err := writeEvalRunsWithOptions(&createdAsc, evalRunsOptions{
+		Sort:   "created",
+		Order:  "ASC",
+		AsJSON: true,
+	}); err != nil {
+		t.Fatalf("created asc unexpected error: %v", err)
+	}
+	if err := json.Unmarshal(createdAsc.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Runs) != 3 || doc.Runs[0]["id"] != "run-low" || doc.Runs[2]["id"] != "run-high" {
+		t.Fatalf("expected ascending created order [run-low, run-mid, run-high], got %+v", doc.Runs)
+	}
+}

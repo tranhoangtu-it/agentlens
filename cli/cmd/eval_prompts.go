@@ -47,6 +47,7 @@ var (
 	evalRunsMaxScore  float64
 	evalRunsLimit     int
 	evalRunsSort      string
+	evalRunsOrder     string
 	evalRunsFailBelow float64
 	evalRunsJSON      bool
 
@@ -95,6 +96,7 @@ var evalRunsCmd = &cobra.Command{
 			Search:     evalRunsSearch,
 			Limit:      evalRunsLimit,
 			Sort:       evalRunsSort,
+			Order:      evalRunsOrder,
 			AsJSON:     evalRunsJSON,
 		}
 		if cmd.Flags().Changed("min-score") {
@@ -217,6 +219,7 @@ func init() {
 	evalRunsCmd.Flags().Float64Var(&evalRunsMaxScore, "max-score", 0, "Maximum score (inclusive)")
 	evalRunsCmd.Flags().IntVar(&evalRunsLimit, "limit", 50, "Maximum number of runs")
 	evalRunsCmd.Flags().StringVar(&evalRunsSort, "sort", "", "Sort runs by: score or created")
+	evalRunsCmd.Flags().StringVar(&evalRunsOrder, "order", "", "Sort order when --sort is set: asc or desc")
 	evalRunsCmd.Flags().Float64Var(&evalRunsFailBelow, "fail-below", 0, "Exit non-zero if any matching run score is below threshold")
 	evalRunsCmd.Flags().BoolVar(&evalRunsJSON, "json", false, "Output raw JSON")
 
@@ -425,6 +428,7 @@ type evalRunsOptions struct {
 	MaxScore   *float64
 	Limit      int
 	Sort       string
+	Order      string
 	FailBelow  *float64
 	AsJSON     bool
 }
@@ -440,6 +444,16 @@ func normalizeEvalSortField(raw string, allowed ...string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("invalid --sort %q (want %s)", raw, strings.Join(allowed, ", "))
+}
+
+func normalizeEvalSortOrder(raw string) (string, error) {
+	order := strings.ToLower(strings.TrimSpace(raw))
+	switch order {
+	case "", "desc", "asc":
+		return order, nil
+	default:
+		return "", fmt.Errorf("invalid --order %q (want asc or desc)", raw)
+	}
 }
 
 func writeEvalRuns(w io.Writer, criteriaID, traceID string, limit int, asJSON bool) error {
@@ -468,6 +482,11 @@ func writeEvalRunsWithOptions(w io.Writer, opts evalRunsOptions) error {
 	if err != nil {
 		return err
 	}
+	sortOrder, err := normalizeEvalSortOrder(opts.Order)
+	if err != nil {
+		return err
+	}
+	asc := sortOrder == "asc"
 
 	params := url.Values{}
 	if opts.CriteriaID != "" {
@@ -556,12 +575,18 @@ func writeEvalRunsWithOptions(w io.Writer, opts evalRunsOptions) error {
 				sI, _ := evalFloatVal(runs[i], "score")
 				sJ, _ := evalFloatVal(runs[j], "score")
 				if sI != sJ {
+					if asc {
+						return sI < sJ
+					}
 					return sI > sJ
 				}
 			case "created":
 				cI := strVal(runs[i], "created_at")
 				cJ := strVal(runs[j], "created_at")
 				if cI != cJ {
+					if asc {
+						return cI < cJ
+					}
 					return cI > cJ
 				}
 			}
