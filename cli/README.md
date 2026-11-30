@@ -120,7 +120,7 @@ agentlens settings set --provider anthropic --model claude-sonnet-4-5 [--api-key
 ### Summary metrics & latency percentiles (`stats`)
 
 ```bash
-agentlens stats [--agent=my-agent] [--status=completed] [--limit=200] [--json]
+agentlens stats [--agent=my-agent] [--status=completed] [--sort=cost] [--order=asc|desc] [--limit=200] [--json]
 ```
 
 Aggregates trace counts, error rate, total/average cost, `P50`/`P95` duration, and a per-agent breakdown.

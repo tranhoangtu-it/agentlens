@@ -61,6 +61,7 @@ type traceStatsOptions struct {
 	ToDate       string
 	Limit        int
 	Sort         string
+	Order        string
 	OnlyErrors   bool
 	AsJSON       bool
 	MaxErrorRate *float64
@@ -75,6 +76,7 @@ var (
 	statsTo           string
 	statsLimit        int
 	statsSort         string
+	statsOrder        string
 	statsOnlyErrors   bool
 	statsJSON         bool
 	statsMaxErrorRate float64
@@ -94,6 +96,7 @@ var statsCmd = &cobra.Command{
 			ToDate:     statsTo,
 			Limit:      statsLimit,
 			Sort:       statsSort,
+			Order:      statsOrder,
 			OnlyErrors: statsOnlyErrors,
 			AsJSON:     statsJSON,
 		}
@@ -120,6 +123,7 @@ func init() {
 	statsCmd.Flags().StringVar(&statsTo, "to", "", "ISO date upper bound on created_at")
 	statsCmd.Flags().IntVar(&statsLimit, "limit", 200, "Maximum traces to sample (1..200)")
 	statsCmd.Flags().StringVar(&statsSort, "sort", "traces", "Sort per-agent breakdown (traces|errors|cost|duration|name)")
+	statsCmd.Flags().StringVar(&statsOrder, "order", "", "Sort direction for per-agent breakdown (asc|desc)")
 	statsCmd.Flags().BoolVar(&statsOnlyErrors, "only-errors", false, "Only show agents with errors > 0 in breakdown")
 	statsCmd.Flags().Float64Var(&statsMaxErrorRate, "max-error-rate", 0, "Exit non-zero if error rate (%) exceeds this threshold (0..100)")
 	statsCmd.Flags().Float64Var(&statsMaxP95Ms, "max-p95-ms", 0, "Exit non-zero if P95 latency (ms) exceeds this threshold (> 0)")
@@ -147,7 +151,18 @@ func validateStatsSort(raw string) (string, error) {
 	}
 }
 
-func sortAndFilterAgentStats(agents []AgentStats, sortBy string, onlyErrors bool) []AgentStats {
+func validateStatsOrder(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return "", nil
+	case "asc", "desc":
+		return strings.ToLower(strings.TrimSpace(raw)), nil
+	default:
+		return "", fmt.Errorf("invalid --order %q (must be asc or desc)", raw)
+	}
+}
+
+func sortAndFilterAgentStats(agents []AgentStats, sortBy, order string, onlyErrors bool) []AgentStats {
 	out := make([]AgentStats, 0, len(agents))
 	for _, a := range agents {
 		if onlyErrors && a.Errors == 0 {
@@ -156,26 +171,37 @@ func sortAndFilterAgentStats(agents []AgentStats, sortBy string, onlyErrors bool
 		out = append(out, a)
 	}
 	norm := strings.ToLower(strings.TrimSpace(sortBy))
+	normOrder := strings.ToLower(strings.TrimSpace(order))
+	asc := norm == "name"
+	if normOrder != "" {
+		asc = normOrder == "asc"
+	}
 	sort.Slice(out, func(i, j int) bool {
+		var equal, less bool
 		switch norm {
 		case "errors":
-			if out[i].Errors != out[j].Errors {
-				return out[i].Errors > out[j].Errors
-			}
+			equal = out[i].Errors == out[j].Errors
+			less = out[i].Errors < out[j].Errors
 		case "cost":
-			if out[i].TotalCostUSD != out[j].TotalCostUSD {
-				return out[i].TotalCostUSD > out[j].TotalCostUSD
-			}
+			equal = out[i].TotalCostUSD == out[j].TotalCostUSD
+			less = out[i].TotalCostUSD < out[j].TotalCostUSD
 		case "duration":
-			if out[i].AvgDurationMs != out[j].AvgDurationMs {
-				return out[i].AvgDurationMs > out[j].AvgDurationMs
-			}
+			equal = out[i].AvgDurationMs == out[j].AvgDurationMs
+			less = out[i].AvgDurationMs < out[j].AvgDurationMs
 		case "name":
-			return strings.ToLower(out[i].AgentName) < strings.ToLower(out[j].AgentName)
+			aName := strings.ToLower(out[i].AgentName)
+			bName := strings.ToLower(out[j].AgentName)
+			equal = aName == bName
+			less = aName < bName
 		default:
-			if out[i].Traces != out[j].Traces {
-				return out[i].Traces > out[j].Traces
+			equal = out[i].Traces == out[j].Traces
+			less = out[i].Traces < out[j].Traces
+		}
+		if !equal {
+			if asc {
+				return less
 			}
+			return !less
 		}
 		return out[i].AgentName < out[j].AgentName
 	})
@@ -184,6 +210,9 @@ func sortAndFilterAgentStats(agents []AgentStats, sortBy string, onlyErrors bool
 
 func validateStatsThresholds(opts traceStatsOptions) error {
 	if _, err := validateStatsSort(opts.Sort); err != nil {
+		return err
+	}
+	if _, err := validateStatsOrder(opts.Order); err != nil {
 		return err
 	}
 	if opts.MaxErrorRate != nil && (math.IsNaN(*opts.MaxErrorRate) || *opts.MaxErrorRate < 0 || *opts.MaxErrorRate > 100) {
@@ -258,7 +287,7 @@ func writeTraceStatsWithOptions(w io.Writer, opts traceStatsOptions) error {
 		return err
 	}
 	report := computeTraceStats(records, total)
-	report.Agents = sortAndFilterAgentStats(report.Agents, opts.Sort, opts.OnlyErrors)
+	report.Agents = sortAndFilterAgentStats(report.Agents, opts.Sort, opts.Order, opts.OnlyErrors)
 
 	out := &output.Writer{Out: w, Err: os.Stderr}
 	if opts.AsJSON {

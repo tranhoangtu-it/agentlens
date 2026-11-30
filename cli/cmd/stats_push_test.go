@@ -268,4 +268,32 @@ func TestTraceStatsAgentSortAndOnlyErrors(t *testing.T) {
 	if len(errRep.Agents) != 1 || errRep.Agents[0].AgentName != "planner" {
 		t.Fatalf("expected only planner with --only-errors, got %+v", errRep.Agents)
 	}
+
+	if err := writeTraceStatsWithOptions(&bytes.Buffer{}, traceStatsOptions{Limit: 10, Order: "sideways"}); err == nil {
+		t.Fatal("expected invalid --order error")
+	}
+
+	var costAscJSON bytes.Buffer
+	if err := writeTraceStatsWithOptions(&costAscJSON, traceStatsOptions{Limit: 50, Sort: "cost", Order: "asc", AsJSON: true}); err != nil {
+		t.Fatal(err)
+	}
+	var costAscRep TraceStatsReport
+	if err := json.Unmarshal(costAscJSON.Bytes(), &costAscRep); err != nil {
+		t.Fatal(err)
+	}
+	if len(costAscRep.Agents) != 2 || costAscRep.Agents[0].AgentName != "planner" {
+		t.Fatalf("expected planner first for --sort cost --order asc, got %+v", costAscRep.Agents)
+	}
+
+	var nameDescJSON bytes.Buffer
+	if err := writeTraceStatsWithOptions(&nameDescJSON, traceStatsOptions{Limit: 50, Sort: "name", Order: "desc", AsJSON: true}); err != nil {
+		t.Fatal(err)
+	}
+	var nameDescRep TraceStatsReport
+	if err := json.Unmarshal(nameDescJSON.Bytes(), &nameDescRep); err != nil {
+		t.Fatal(err)
+	}
+	if len(nameDescRep.Agents) != 2 || nameDescRep.Agents[0].AgentName != "planner" {
+		t.Fatalf("expected planner first for --sort name --order desc, got %+v", nameDescRep.Agents)
+	}
 }
