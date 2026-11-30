@@ -544,3 +544,53 @@ func TestAlertRulesSearchAndSort(t *testing.T) {
 		t.Fatalf("expected agent order [ar-1, ar-2, ar-3], got %+v", doc.Rules)
 	}
 }
+
+func TestAlertRulesOrderDescAndValidation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"rules":[
+			{"id":"ar-1","name":"Alpha Cost Cap","agent_name":"coder","metric":"cost","operator":"gt","threshold":1.5,"mode":"log","enabled":true},
+			{"id":"ar-2","name":"Beta Latency P95","agent_name":"planner","metric":"latency","operator":"gt","threshold":400,"mode":"log","enabled":true},
+			{"id":"ar-3","name":"Zeta Latency","agent_name":"reviewer","metric":"latency","operator":"gt","threshold":2500,"mode":"webhook","enabled":true}
+		]}`))
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	if err := writeAlertRulesWithOptions(&bytes.Buffer{}, alertRulesOptions{Order: "sideways"}); err == nil {
+		t.Fatal("expected error for invalid --order")
+	}
+
+	var descBuf bytes.Buffer
+	if err := writeAlertRulesWithOptions(&descBuf, alertRulesOptions{
+		Sort:   "threshold",
+		Order:  "DESC",
+		AsJSON: true,
+	}); err != nil {
+		t.Fatalf("alerts rules --sort threshold --order desc failed: %v", err)
+	}
+	var doc struct {
+		Rules []map[string]interface{} `json:"rules"`
+		Total int                      `json:"total"`
+	}
+	if err := json.Unmarshal(descBuf.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Total != 3 || doc.Rules[0]["id"] != "ar-3" || doc.Rules[2]["id"] != "ar-1" {
+		t.Fatalf("expected descending threshold [ar-3, ar-1, ar-2], got %+v", doc.Rules)
+	}
+
+	var idDescBuf bytes.Buffer
+	if err := writeAlertRulesWithOptions(&idDescBuf, alertRulesOptions{
+		Order:  "desc",
+		AsJSON: true,
+	}); err != nil {
+		t.Fatalf("alerts rules --order desc failed: %v", err)
+	}
+	if err := json.Unmarshal(idDescBuf.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Total != 3 || doc.Rules[0]["id"] != "ar-3" || doc.Rules[1]["id"] != "ar-2" || doc.Rules[2]["id"] != "ar-1" {
+		t.Fatalf("expected descending ID [ar-3, ar-2, ar-1], got %+v", doc.Rules)
+	}
+}

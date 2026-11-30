@@ -385,6 +385,7 @@ var (
 	alertsRulesSearch          string
 	alertsRulesOnlyEnabled     bool
 	alertsRulesSort            string
+	alertsRulesOrder           string
 	alertsRulesLimit           int
 	alertsRulesJSON            bool
 	alertsSummaryJSON          bool
@@ -421,6 +422,7 @@ var alertsRulesCmd = &cobra.Command{
 			Search:      alertsRulesSearch,
 			OnlyEnabled: alertsRulesOnlyEnabled,
 			Sort:        alertsRulesSort,
+			Order:       alertsRulesOrder,
 			Limit:       alertsRulesLimit,
 			AsJSON:      alertsRulesJSON,
 		})
@@ -464,6 +466,7 @@ func init() {
 	alertsRulesCmd.Flags().StringVarP(&alertsRulesSearch, "search", "q", "", "Filter alert rules by ID, name, or metric substring")
 	alertsRulesCmd.Flags().BoolVar(&alertsRulesOnlyEnabled, "only-enabled", false, "Only show enabled alert rules")
 	alertsRulesCmd.Flags().StringVar(&alertsRulesSort, "sort", "", "Sort alert rules by field: id, name, agent, metric, or threshold")
+	alertsRulesCmd.Flags().StringVar(&alertsRulesOrder, "order", "", "Sort direction: asc or desc (default: asc)")
 	alertsRulesCmd.Flags().IntVar(&alertsRulesLimit, "limit", 0, "Maximum number of alert rules to display (0 = all)")
 	alertsRulesCmd.Flags().BoolVar(&alertsRulesJSON, "json", false, "Output raw JSON")
 	alertsSummaryCmd.Flags().BoolVar(&alertsSummaryJSON, "json", false, "Output raw JSON")
@@ -569,6 +572,7 @@ type alertRulesOptions struct {
 	Search      string
 	OnlyEnabled bool
 	Sort        string
+	Order       string
 	Limit       int
 	AsJSON      bool
 }
@@ -595,6 +599,10 @@ func writeAlertRulesWithOptions(w io.Writer, opts alertRulesOptions) error {
 	if err != nil {
 		return err
 	}
+	normOrder, err := normalizeEvalSortOrder(opts.Order)
+	if err != nil {
+		return err
+	}
 	wantSearch := strings.ToLower(strings.TrimSpace(opts.Search))
 	params := url.Values{}
 	if opts.Agent != "" {
@@ -610,7 +618,7 @@ func writeAlertRulesWithOptions(w io.Writer, opts alertRulesOptions) error {
 	if err != nil {
 		return err
 	}
-	if opts.AsJSON && !opts.OnlyEnabled && wantSearch == "" && sortField == "" && opts.Limit == 0 {
+	if opts.AsJSON && !opts.OnlyEnabled && wantSearch == "" && sortField == "" && normOrder == "" && opts.Limit == 0 {
 		return printRawJSON(w, body)
 	}
 	var payload struct {
@@ -632,7 +640,11 @@ func writeAlertRulesWithOptions(w io.Writer, opts alertRulesOptions) error {
 		}
 		rulesSlice = append(rulesSlice, r)
 	}
-	if sortField != "" {
+	if sortField != "" || normOrder != "" {
+		if sortField == "" {
+			sortField = "id"
+		}
+		asc := normOrder != "desc"
 		sortKeys := map[string]string{
 			"id":     "id",
 			"name":   "name",
@@ -644,17 +656,28 @@ func writeAlertRulesWithOptions(w io.Writer, opts alertRulesOptions) error {
 				ti, erri := strconv.ParseFloat(strVal(rulesSlice[i], "threshold"), 64)
 				tj, errj := strconv.ParseFloat(strVal(rulesSlice[j], "threshold"), 64)
 				if erri == nil && errj == nil && ti != tj {
-					return ti < tj
+					if asc {
+						return ti < tj
+					}
+					return ti > tj
 				}
 			} else {
 				key := sortKeys[sortField]
 				vi := strings.ToLower(strVal(rulesSlice[i], key))
 				vj := strings.ToLower(strVal(rulesSlice[j], key))
 				if vi != vj {
-					return vi < vj
+					if asc {
+						return vi < vj
+					}
+					return vi > vj
 				}
 			}
-			return strings.ToLower(strVal(rulesSlice[i], "id")) < strings.ToLower(strVal(rulesSlice[j], "id"))
+			idi := strings.ToLower(strVal(rulesSlice[i], "id"))
+			idj := strings.ToLower(strVal(rulesSlice[j], "id"))
+			if asc {
+				return idi < idj
+			}
+			return idi > idj
 		})
 	}
 	if opts.Limit > 0 && len(rulesSlice) > opts.Limit {
