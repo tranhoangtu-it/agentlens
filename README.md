@@ -5,6 +5,7 @@
 </p>
 
 <p align="center">
+  <a href="https://tranhoangtu-it.github.io/agentlens/"><img src="https://img.shields.io/badge/Live_Demo-Trace_Explorer-38BDF8?style=flat&logo=googlechrome&logoColor=white" alt="Live Demo"></a>
   <a href="https://github.com/tranhoangtu-it/agentlens/actions"><img src="https://github.com/tranhoangtu-it/agentlens/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/tranhoangtu-it/agentlens/releases"><img src="https://img.shields.io/github/v/release/tranhoangtu-it/agentlens" alt="Release"></a>
   <a href="https://github.com/tranhoangtu-it/agentlens/blob/main/LICENSE"><img src="https://img.shields.io/github/license/tranhoangtu-it/agentlens" alt="License"></a>
@@ -12,6 +13,10 @@
   <img src="https://img.shields.io/badge/TypeScript-5.0+-blue?logo=typescript&logoColor=white" alt="TypeScript">
   <img src="https://img.shields.io/badge/.NET-8.0+-purple?logo=dotnet&logoColor=white" alt=".NET">
   <img src="https://img.shields.io/badge/Go-1.22+-00ADD8?logo=go&logoColor=white" alt="Go">
+</p>
+
+<p align="center">
+  <a href="https://tranhoangtu-it.github.io/agentlens/"><strong>Try the Interactive Trace Waterfall &amp; Failure Autopsy Explorer</strong></a>
 </p>
 
 ---

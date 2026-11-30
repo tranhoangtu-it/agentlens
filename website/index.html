@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AgentLens — Interactive AI Agent Trace &amp; Autopsy Explorer</title>
+  <meta name="description" content="Explore AgentLens interactively: inspect nested LLM and MCP tool-call spans, failure autopsy diagnoses, token flamegraphs, and prompt eval rubrics." />
+  <meta property="og:title" content="AgentLens — Chrome DevTools for AI Agents" />
+  <meta property="og:description" content="Self-hosted AI agent observability: trace MCP tool calls, replay runs, and run LLM-as-judge prompt evals." />
+  <meta property="og:url" content="https://tranhoangtu-it.github.io/agentlens/" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <span class="logo">&#x1F50D;</span>
+        <strong>AgentLens</strong>
+        <span class="pill">Chrome DevTools for AI Agents &middot; Trace Replay Demo</span>
+      </div>
+      <div class="actions">
+        <a class="btn" href="https://pypi.org/project/agentlens-observe/" target="_blank" rel="noopener">PyPI (agentlens-observe)</a>
+        <a class="btn star" href="https://github.com/tranhoangtu-it/agentlens" target="_blank" rel="noopener">&#9733; Star on GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <h1>See Why Your AI Agent Failed &mdash; Span by Span</h1>
+      <p>Click any execution span in the trace waterfall below to inspect prompts, MCP tool arguments, error autopsy diagnostics, and eval scores.</p>
+    </section>
+
+    <section class="card install-card">
+      <div class="code-row">
+        <code>pip install agentlens-observe &amp;&amp; docker compose up</code>
+        <button type="button" class="btn sm" id="copyBtn">Copy</button>
+      </div>
+    </section>
+
+    <section class="grid">
+      <div class="card">
+        <div class="head">
+          <h2>Execution Trace Waterfall</h2>
+          <span class="muted" id="runStats">5 spans &middot; 1,840 ms &middot; $0.0084</span>
+        </div>
+        <div id="spanList" class="span-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="head">
+          <h2>Span &amp; Autopsy Inspector</h2>
+          <span class="muted" id="spanStatusBadge">-</span>
+        </div>
+        <div id="spanDetail" class="detail-box"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer container">
+    <span>MIT &copy; 2026 <a href="https://github.com/tranhoangtu-it" target="_blank" rel="noopener">Tran Hoang Tu</a></span>
+    <span><a href="https://tranhoangtu-it.github.io/clawleak/">clawleak</a> &middot; <a href="https://tranhoangtu-it.github.io/kvguard/">kvguard</a> &middot; <a href="https://tranhoangtu-it.github.io/twokey/">twokey</a></span>
+  </footer>
+  <script src="app.js"></script>
+</body>
+</html>
