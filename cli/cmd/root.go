@@ -11,7 +11,7 @@ import (
 	"github.com/tranhoangtu-it/agentlens/cli/internal/api"
 )
 
-const version = "1.35.0"
+const version = "1.36.0"
 
 // Config holds the persisted user configuration.
 type Config struct {

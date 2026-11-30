@@ -146,6 +146,7 @@ var (
 	agentsSearch     string
 	agentsLimit      int
 	agentsSort       string
+	agentsOrder      string
 	agentsOnlyErrors bool
 	agentsJSON       bool
 )
@@ -155,7 +156,7 @@ var agentsCmd = &cobra.Command{
 	Short: "List distinct registered agent names and optional rolled-up metrics",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writeAgentsWithFilter(os.Stdout, agentsStats, agentsSearch, agentsLimit, agentsSort, agentsOnlyErrors, agentsJSON)
+		return writeAgentsWithFilterAndOrder(os.Stdout, agentsStats, agentsSearch, agentsLimit, agentsSort, agentsOrder, agentsOnlyErrors, agentsJSON)
 	},
 }
 
@@ -164,6 +165,7 @@ func init() {
 	agentsCmd.Flags().StringVarP(&agentsSearch, "search", "q", "", "Filter agent names by case-insensitive substring")
 	agentsCmd.Flags().IntVar(&agentsLimit, "limit", 0, "Maximum number of agents to display")
 	agentsCmd.Flags().StringVar(&agentsSort, "sort", "traces", "Sort agent stats by: traces, errors, cost, duration, name")
+	agentsCmd.Flags().StringVar(&agentsOrder, "order", "", "Sort order: asc or desc (default: asc for name, desc for metrics)")
 	agentsCmd.Flags().BoolVar(&agentsOnlyErrors, "only-errors", false, "With --stats, include only agents with at least one error")
 	agentsCmd.Flags().BoolVar(&agentsJSON, "json", false, "Output raw JSON")
 }
@@ -194,6 +196,10 @@ func writeAgentsSorted(w io.Writer, withStats bool, search string, limit int, so
 }
 
 func writeAgentsWithFilter(w io.Writer, withStats bool, search string, limit int, sortBy string, onlyErrors bool, asJSON bool) error {
+	return writeAgentsWithFilterAndOrder(w, withStats, search, limit, sortBy, "", onlyErrors, asJSON)
+}
+
+func writeAgentsWithFilterAndOrder(w io.Writer, withStats bool, search string, limit int, sortBy string, order string, onlyErrors bool, asJSON bool) error {
 	if onlyErrors && !withStats {
 		return errors.New("--only-errors requires --stats")
 	}
@@ -204,13 +210,17 @@ func writeAgentsWithFilter(w io.Writer, withStats bool, search string, limit int
 	if err != nil {
 		return err
 	}
+	normOrder, err := normalizeEvalSortOrder(order)
+	if err != nil {
+		return err
+	}
 	wantSearch := strings.ToLower(strings.TrimSpace(search))
 
 	body, err := doJSONRequest(http.MethodGet, "/api/agents", nil, nil)
 	if err != nil {
 		return err
 	}
-	if !withStats && asJSON && wantSearch == "" && limit == 0 && wantSort != "name" {
+	if !withStats && asJSON && wantSearch == "" && limit == 0 && wantSort != "name" && normOrder == "" {
 		return printRawJSON(w, body)
 	}
 	var payload struct {
@@ -228,8 +238,11 @@ func writeAgentsWithFilter(w io.Writer, withStats bool, search string, limit int
 			}
 			filtered = append(filtered, name)
 		}
-		if wantSort == "name" {
+		if wantSort == "name" || normOrder != "" {
 			sort.Strings(filtered)
+			if normOrder == "desc" {
+				sort.Sort(sort.Reverse(sort.StringSlice(filtered)))
+			}
 		}
 		if limit > 0 && len(filtered) > limit {
 			filtered = filtered[:limit]
@@ -281,24 +294,45 @@ func writeAgentsWithFilter(w io.Writer, withStats bool, search string, limit int
 		}
 		merged = append(merged, entry)
 	}
+	asc := wantSort == "name"
+	if normOrder == "asc" {
+		asc = true
+	} else if normOrder == "desc" {
+		asc = false
+	}
 	sort.Slice(merged, func(i, j int) bool {
 		switch wantSort {
 		case "errors":
 			if merged[i].Errors != merged[j].Errors {
+				if asc {
+					return merged[i].Errors < merged[j].Errors
+				}
 				return merged[i].Errors > merged[j].Errors
 			}
 		case "cost":
 			if merged[i].TotalCostUSD != merged[j].TotalCostUSD {
+				if asc {
+					return merged[i].TotalCostUSD < merged[j].TotalCostUSD
+				}
 				return merged[i].TotalCostUSD > merged[j].TotalCostUSD
 			}
 		case "duration":
 			if merged[i].AvgDurationMs != merged[j].AvgDurationMs {
+				if asc {
+					return merged[i].AvgDurationMs < merged[j].AvgDurationMs
+				}
 				return merged[i].AvgDurationMs > merged[j].AvgDurationMs
 			}
 		case "name":
-			return merged[i].AgentName < merged[j].AgentName
+			if asc {
+				return merged[i].AgentName < merged[j].AgentName
+			}
+			return merged[i].AgentName > merged[j].AgentName
 		default:
 			if merged[i].Traces != merged[j].Traces {
+				if asc {
+					return merged[i].Traces < merged[j].Traces
+				}
 				return merged[i].Traces > merged[j].Traces
 			}
 		}

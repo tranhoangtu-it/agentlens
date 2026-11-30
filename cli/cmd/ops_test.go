@@ -332,6 +332,69 @@ func TestHealthAlertsThresholdAndAgentsSort(t *testing.T) {
 	}
 }
 
+func TestAgentsOrderAndValidation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/agents":
+			_, _ = w.Write([]byte(`{"agents":["alpha","zeta","beta"]}`))
+		case "/api/traces":
+			_, _ = w.Write([]byte(`{"traces":[{"id":"t1","agent_name":"alpha","status":"completed","duration_ms":100,"total_cost_usd":0.01},{"id":"t2","agent_name":"beta","status":"error","duration_ms":300,"total_cost_usd":0.09},{"id":"t3","agent_name":"zeta","status":"completed","duration_ms":200,"total_cost_usd":0.04}],"total":3}`))
+		default:
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	var badOrder bytes.Buffer
+	if err := writeAgentsWithFilterAndOrder(&badOrder, true, "", 0, "cost", "sideways", false, true); err == nil {
+		t.Fatal("expected invalid --order error")
+	}
+
+	var costAscBuf bytes.Buffer
+	if err := writeAgentsWithFilterAndOrder(&costAscBuf, true, "", 0, "cost", "ASC", false, true); err != nil {
+		t.Fatalf("agents --stats --sort cost --order asc failed: %v", err)
+	}
+	var costAsc struct {
+		Agents []AgentStats `json:"agents"`
+	}
+	if err := json.Unmarshal(costAscBuf.Bytes(), &costAsc); err != nil {
+		t.Fatal(err)
+	}
+	if len(costAsc.Agents) != 3 || costAsc.Agents[0].AgentName != "alpha" || costAsc.Agents[2].AgentName != "beta" {
+		t.Fatalf("expected [alpha zeta beta] for cost asc, got %+v", costAsc.Agents)
+	}
+
+	var nameDescStatsBuf bytes.Buffer
+	if err := writeAgentsWithFilterAndOrder(&nameDescStatsBuf, true, "", 0, "name", "desc", false, true); err != nil {
+		t.Fatalf("agents --stats --sort name --order desc failed: %v", err)
+	}
+	var nameDescStats struct {
+		Agents []AgentStats `json:"agents"`
+	}
+	if err := json.Unmarshal(nameDescStatsBuf.Bytes(), &nameDescStats); err != nil {
+		t.Fatal(err)
+	}
+	if len(nameDescStats.Agents) != 3 || nameDescStats.Agents[0].AgentName != "zeta" || nameDescStats.Agents[2].AgentName != "alpha" {
+		t.Fatalf("expected [zeta beta alpha] for name desc stats, got %+v", nameDescStats.Agents)
+	}
+
+	var namesDescBuf bytes.Buffer
+	if err := writeAgentsWithFilterAndOrder(&namesDescBuf, false, "", 0, "name", "desc", false, true); err != nil {
+		t.Fatalf("agents --sort name --order desc failed: %v", err)
+	}
+	var namesDesc struct {
+		Agents []string `json:"agents"`
+	}
+	if err := json.Unmarshal(namesDescBuf.Bytes(), &namesDesc); err != nil {
+		t.Fatal(err)
+	}
+	if len(namesDesc.Agents) != 3 || namesDesc.Agents[0] != "zeta" || namesDesc.Agents[1] != "beta" || namesDesc.Agents[2] != "alpha" {
+		t.Fatalf("expected [zeta beta alpha] for names desc, got %+v", namesDesc.Agents)
+	}
+}
+
 func TestAlertsListExitCodeAndRulesLimit(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

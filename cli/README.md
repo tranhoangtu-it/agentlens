@@ -84,7 +84,7 @@ agentlens traces export <trace-id> [-o trace.otlp.json]
 
 ```bash
 agentlens health [--json]
-agentlens agents [--json]
+agentlens agents [--stats] [-q <search>] [--sort=traces|errors|cost|duration|name] [--order=asc|desc] [--only-errors] [--limit=50] [--json]
 agentlens alerts list [--agent=my-agent] [--unresolved] [--json]
 agentlens alerts rules [--agent=my-agent] [--metric=cost] [-q <search>] [--only-enabled] [--sort=id|name|agent|metric|threshold] [--limit=50] [--json]
 agentlens alerts summary [--json]
