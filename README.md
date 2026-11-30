@@ -167,6 +167,10 @@ cd cli && go build -o agentlens .
 
 Contributions welcome! See [issues](https://github.com/tranhoangtu-it/agentlens/issues) for good first issues.
 
+## Related
+
+- **[`clawleak`](https://github.com/tranhoangtu-it/clawleak)** — Find, losslessly redact, and block plaintext secrets leaked into Claude Code, Cursor, Codex, Gemini CLI, Aider & MCP local files (`npx clawleak` · 0 deps · 100% offline).
+
 ## License
 
 See [LICENSE](./LICENSE) for details.
