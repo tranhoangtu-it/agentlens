@@ -424,3 +424,60 @@ func TestAutopsyFailOnSeverityGate(t *testing.T) {
 		t.Fatalf("expected JSON printed before error:\n%s", failJSON.String())
 	}
 }
+
+func TestAlertRulesSearchAndSort(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/alert-rules" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"rules":[
+			{"id":"ar-3","name":"Zeta Latency","agent_name":"reviewer","metric":"latency","operator":"gt","threshold":2500,"mode":"webhook","enabled":true},
+			{"id":"ar-1","name":"Alpha Cost Cap","agent_name":"coder","metric":"cost","operator":"gt","threshold":1.5,"mode":"log","enabled":true},
+			{"id":"ar-2","name":"Beta Latency P95","agent_name":"planner","metric":"latency","operator":"gt","threshold":400,"mode":"log","enabled":true}
+		]}`))
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	if err := writeAlertRulesWithOptions(&bytes.Buffer{}, alertRulesOptions{Sort: "invalid"}); err == nil {
+		t.Fatal("expected error for invalid --sort")
+	}
+
+	var buf bytes.Buffer
+	if err := writeAlertRulesWithOptions(&buf, alertRulesOptions{
+		Search: "latency",
+		Sort:   "threshold",
+		Limit:  2,
+		AsJSON: true,
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var doc struct {
+		Rules []map[string]interface{} `json:"rules"`
+		Total int                      `json:"total"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Total != 2 || len(doc.Rules) != 2 {
+		t.Fatalf("expected 2 latency rules, got %+v", doc)
+	}
+	if doc.Rules[0]["id"] != "ar-2" || doc.Rules[1]["id"] != "ar-3" {
+		t.Fatalf("expected threshold ascending [ar-2, ar-3], got %+v", doc.Rules)
+	}
+
+	var nameBuf bytes.Buffer
+	if err := writeAlertRulesWithOptions(&nameBuf, alertRulesOptions{
+		Sort:   "agent",
+		AsJSON: true,
+	}); err != nil {
+		t.Fatalf("unexpected agent sort error: %v", err)
+	}
+	if err := json.Unmarshal(nameBuf.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Total != 3 || doc.Rules[0]["id"] != "ar-1" || doc.Rules[1]["id"] != "ar-2" || doc.Rules[2]["id"] != "ar-3" {
+		t.Fatalf("expected agent order [ar-1, ar-2, ar-3], got %+v", doc.Rules)
+	}
+}

@@ -348,7 +348,9 @@ var (
 	alertsListExitCode         bool
 	alertsRulesAgent           string
 	alertsRulesMetric          string
+	alertsRulesSearch          string
 	alertsRulesOnlyEnabled     bool
+	alertsRulesSort            string
 	alertsRulesLimit           int
 	alertsRulesJSON            bool
 	alertsSummaryJSON          bool
@@ -379,14 +381,15 @@ var alertsRulesCmd = &cobra.Command{
 	Short: "List configured alert rules",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writeAlertRulesWithLimit(
-			os.Stdout,
-			alertsRulesAgent,
-			alertsRulesMetric,
-			alertsRulesOnlyEnabled,
-			alertsRulesLimit,
-			alertsRulesJSON,
-		)
+		return writeAlertRulesWithOptions(os.Stdout, alertRulesOptions{
+			Agent:       alertsRulesAgent,
+			Metric:      alertsRulesMetric,
+			Search:      alertsRulesSearch,
+			OnlyEnabled: alertsRulesOnlyEnabled,
+			Sort:        alertsRulesSort,
+			Limit:       alertsRulesLimit,
+			AsJSON:      alertsRulesJSON,
+		})
 	},
 }
 
@@ -424,7 +427,9 @@ func init() {
 
 	alertsRulesCmd.Flags().StringVar(&alertsRulesAgent, "agent", "", "Filter rules by agent name")
 	alertsRulesCmd.Flags().StringVar(&alertsRulesMetric, "metric", "", "Filter rules by metric (cost, error_rate, latency, missing_span)")
+	alertsRulesCmd.Flags().StringVarP(&alertsRulesSearch, "search", "q", "", "Filter alert rules by ID, name, or metric substring")
 	alertsRulesCmd.Flags().BoolVar(&alertsRulesOnlyEnabled, "only-enabled", false, "Only show enabled alert rules")
+	alertsRulesCmd.Flags().StringVar(&alertsRulesSort, "sort", "", "Sort alert rules by field: id, name, agent, metric, or threshold")
 	alertsRulesCmd.Flags().IntVar(&alertsRulesLimit, "limit", 0, "Maximum number of alert rules to display (0 = all)")
 	alertsRulesCmd.Flags().BoolVar(&alertsRulesJSON, "json", false, "Output raw JSON")
 	alertsSummaryCmd.Flags().BoolVar(&alertsSummaryJSON, "json", false, "Output raw JSON")
@@ -524,29 +529,54 @@ func writeAlertsListWithOptions(w io.Writer, agent, severity string, unresolvedO
 	return nil
 }
 
+type alertRulesOptions struct {
+	Agent       string
+	Metric      string
+	Search      string
+	OnlyEnabled bool
+	Sort        string
+	Limit       int
+	AsJSON      bool
+}
+
 func writeAlertRules(w io.Writer, agent, metric string, onlyEnabled bool, asJSON bool) error {
 	return writeAlertRulesWithLimit(w, agent, metric, onlyEnabled, 0, asJSON)
 }
 
 func writeAlertRulesWithLimit(w io.Writer, agent, metric string, onlyEnabled bool, limit int, asJSON bool) error {
-	if limit < 0 {
-		return fmt.Errorf("--limit must be non-negative, got %d", limit)
+	return writeAlertRulesWithOptions(w, alertRulesOptions{
+		Agent:       agent,
+		Metric:      metric,
+		OnlyEnabled: onlyEnabled,
+		Limit:       limit,
+		AsJSON:      asJSON,
+	})
+}
+
+func writeAlertRulesWithOptions(w io.Writer, opts alertRulesOptions) error {
+	if opts.Limit < 0 {
+		return fmt.Errorf("--limit must be non-negative, got %d", opts.Limit)
 	}
+	sortField, err := normalizeEvalSortField(opts.Sort, "id", "name", "agent", "metric", "threshold")
+	if err != nil {
+		return err
+	}
+	wantSearch := strings.ToLower(strings.TrimSpace(opts.Search))
 	params := url.Values{}
-	if agent != "" {
-		params.Set("agent_name", agent)
+	if opts.Agent != "" {
+		params.Set("agent_name", opts.Agent)
 	}
-	if metric != "" {
-		params.Set("metric", metric)
+	if opts.Metric != "" {
+		params.Set("metric", opts.Metric)
 	}
-	if onlyEnabled {
+	if opts.OnlyEnabled {
 		params.Set("enabled", "true")
 	}
 	body, err := doJSONRequest(http.MethodGet, "/api/alert-rules", params, nil)
 	if err != nil {
 		return err
 	}
-	if asJSON && limit == 0 {
+	if opts.AsJSON && !opts.OnlyEnabled && wantSearch == "" && sortField == "" && opts.Limit == 0 {
 		return printRawJSON(w, body)
 	}
 	var payload struct {
@@ -556,12 +586,48 @@ func writeAlertRulesWithLimit(w io.Writer, agent, metric string, onlyEnabled boo
 		fmt.Fprintln(w, string(body))
 		return nil
 	}
-	rulesSlice := payload.Rules
-	if limit > 0 && len(rulesSlice) > limit {
-		rulesSlice = rulesSlice[:limit]
+	rulesSlice := make([]map[string]interface{}, 0, len(payload.Rules))
+	for _, r := range payload.Rules {
+		if wantSearch != "" {
+			id := strings.ToLower(strVal(r, "id"))
+			name := strings.ToLower(strVal(r, "name"))
+			metricVal := strings.ToLower(strVal(r, "metric"))
+			if !strings.Contains(id, wantSearch) && !strings.Contains(name, wantSearch) && !strings.Contains(metricVal, wantSearch) {
+				continue
+			}
+		}
+		rulesSlice = append(rulesSlice, r)
+	}
+	if sortField != "" {
+		sortKeys := map[string]string{
+			"id":     "id",
+			"name":   "name",
+			"agent":  "agent_name",
+			"metric": "metric",
+		}
+		sort.SliceStable(rulesSlice, func(i, j int) bool {
+			if sortField == "threshold" {
+				ti, erri := strconv.ParseFloat(strVal(rulesSlice[i], "threshold"), 64)
+				tj, errj := strconv.ParseFloat(strVal(rulesSlice[j], "threshold"), 64)
+				if erri == nil && errj == nil && ti != tj {
+					return ti < tj
+				}
+			} else {
+				key := sortKeys[sortField]
+				vi := strings.ToLower(strVal(rulesSlice[i], key))
+				vj := strings.ToLower(strVal(rulesSlice[j], key))
+				if vi != vj {
+					return vi < vj
+				}
+			}
+			return strings.ToLower(strVal(rulesSlice[i], "id")) < strings.ToLower(strVal(rulesSlice[j], "id"))
+		})
+	}
+	if opts.Limit > 0 && len(rulesSlice) > opts.Limit {
+		rulesSlice = rulesSlice[:opts.Limit]
 	}
 	out := &output.Writer{Out: w, Err: os.Stderr}
-	if asJSON {
+	if opts.AsJSON {
 		return out.PrintJSON(map[string]interface{}{
 			"rules": rulesSlice,
 			"total": len(rulesSlice),
