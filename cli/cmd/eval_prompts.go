@@ -32,7 +32,10 @@ var evalCmd = &cobra.Command{
 
 var (
 	evalCriteriaAgent       string
+	evalCriteriaSearch      string
+	evalCriteriaScoreType   string
 	evalCriteriaOnlyEnabled bool
+	evalCriteriaLimit       int
 	evalCriteriaJSON        bool
 
 	evalRunsCriteria  string
@@ -64,7 +67,14 @@ var evalCriteriaCmd = &cobra.Command{
 	Short: "List configured evaluation criteria",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writeEvalCriteriaWithOptions(os.Stdout, evalCriteriaAgent, evalCriteriaOnlyEnabled, evalCriteriaJSON)
+		return writeEvalCriteriaWithFilter(os.Stdout, evalCriteriaOptions{
+			Agent:       evalCriteriaAgent,
+			Search:      evalCriteriaSearch,
+			ScoreType:   evalCriteriaScoreType,
+			OnlyEnabled: evalCriteriaOnlyEnabled,
+			Limit:       evalCriteriaLimit,
+			AsJSON:      evalCriteriaJSON,
+		})
 	},
 }
 
@@ -181,7 +191,10 @@ var promptsDiffCmd = &cobra.Command{
 
 func init() {
 	evalCriteriaCmd.Flags().StringVar(&evalCriteriaAgent, "agent", "", "Filter by agent name")
+	evalCriteriaCmd.Flags().StringVarP(&evalCriteriaSearch, "search", "q", "", "Filter criteria by ID, name, or description substring")
+	evalCriteriaCmd.Flags().StringVar(&evalCriteriaScoreType, "score-type", "", "Filter by score_type (e.g. numeric, boolean)")
 	evalCriteriaCmd.Flags().BoolVar(&evalCriteriaOnlyEnabled, "only-enabled", false, "Show only enabled criteria")
+	evalCriteriaCmd.Flags().IntVar(&evalCriteriaLimit, "limit", 0, "Maximum number of criteria to display (0 = unlimited)")
 	evalCriteriaCmd.Flags().BoolVar(&evalCriteriaJSON, "json", false, "Output raw JSON")
 
 	evalRunsCmd.Flags().StringVar(&evalRunsCriteria, "criteria", "", "Filter by criteria ID")
@@ -266,23 +279,45 @@ func isCriteriaEnabled(c map[string]interface{}) bool {
 	}
 }
 
+type evalCriteriaOptions struct {
+	Agent       string
+	Search      string
+	ScoreType   string
+	OnlyEnabled bool
+	Limit       int
+	AsJSON      bool
+}
+
 func writeEvalCriteria(w io.Writer, agent string, asJSON bool) error {
-	return writeEvalCriteriaWithOptions(w, agent, false, asJSON)
+	return writeEvalCriteriaWithFilter(w, evalCriteriaOptions{Agent: agent, AsJSON: asJSON})
 }
 
 func writeEvalCriteriaWithOptions(w io.Writer, agent string, onlyEnabled, asJSON bool) error {
-	params := url.Values{}
-	if agent != "" {
-		params.Set("agent_name", agent)
+	return writeEvalCriteriaWithFilter(w, evalCriteriaOptions{
+		Agent:       agent,
+		OnlyEnabled: onlyEnabled,
+		AsJSON:      asJSON,
+	})
+}
+
+func writeEvalCriteriaWithFilter(w io.Writer, opts evalCriteriaOptions) error {
+	if opts.Limit < 0 {
+		return fmt.Errorf("--limit must be non-negative, got %d", opts.Limit)
 	}
-	if onlyEnabled {
+	wantSearch := strings.ToLower(strings.TrimSpace(opts.Search))
+	wantScoreType := strings.TrimSpace(opts.ScoreType)
+	params := url.Values{}
+	if opts.Agent != "" {
+		params.Set("agent_name", opts.Agent)
+	}
+	if opts.OnlyEnabled {
 		params.Set("enabled", "true")
 	}
 	body, err := doJSONRequest(http.MethodGet, "/api/eval/criteria", params, nil)
 	if err != nil {
 		return err
 	}
-	if asJSON {
+	if opts.AsJSON && !opts.OnlyEnabled && wantSearch == "" && wantScoreType == "" && opts.Limit == 0 {
 		return printRawJSON(w, body)
 	}
 	var payload struct {
@@ -294,16 +329,42 @@ func writeEvalCriteriaWithOptions(w io.Writer, agent string, onlyEnabled, asJSON
 	}
 	criteria := make([]map[string]interface{}, 0, len(payload.Criteria))
 	for _, c := range payload.Criteria {
-		if onlyEnabled && !isCriteriaEnabled(c) {
+		if opts.OnlyEnabled && !isCriteriaEnabled(c) {
 			continue
 		}
+		if opts.Agent != "" {
+			an := strVal(c, "agent_name")
+			if an != "" && !strings.EqualFold(an, opts.Agent) {
+				continue
+			}
+		}
+		if wantScoreType != "" && !strings.EqualFold(strVal(c, "score_type"), wantScoreType) {
+			continue
+		}
+		if wantSearch != "" {
+			id := strings.ToLower(strVal(c, "id"))
+			name := strings.ToLower(strVal(c, "name"))
+			desc := strings.ToLower(strVal(c, "description"))
+			if !strings.Contains(id, wantSearch) && !strings.Contains(name, wantSearch) && !strings.Contains(desc, wantSearch) {
+				continue
+			}
+		}
 		criteria = append(criteria, c)
+	}
+	if opts.Limit > 0 && len(criteria) > opts.Limit {
+		criteria = criteria[:opts.Limit]
+	}
+	out := &output.Writer{Out: w, Err: os.Stderr}
+	if opts.AsJSON {
+		return out.PrintJSON(map[string]interface{}{
+			"criteria": criteria,
+			"total":    len(criteria),
+		})
 	}
 	if len(criteria) == 0 {
 		fmt.Fprintln(w, "No evaluation criteria configured.")
 		return nil
 	}
-	out := &output.Writer{Out: w, Err: os.Stderr}
 	rows := make([][]string, 0, len(criteria))
 	for _, c := range criteria {
 		rows = append(rows, []string{
