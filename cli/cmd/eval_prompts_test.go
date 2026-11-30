@@ -713,3 +713,53 @@ func TestEvalRunsOrderAscAndValidation(t *testing.T) {
 		t.Fatalf("expected ascending created order [run-low, run-mid, run-high], got %+v", doc.Runs)
 	}
 }
+
+func TestEvalScoresOrderAscAndValidation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/eval/scores" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"scores":[
+			{"criteria_id":"cr-alpha","avg_score":4.8,"run_count":5},
+			{"criteria_id":"cr-beta","avg_score":2.1,"run_count":12},
+			{"criteria_id":"cr-gamma","avg_score":3.6,"run_count":1}
+		]}`))
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	if err := writeEvalScoresWithOptions(&bytes.Buffer{}, evalScoresOptions{Sort: "score", Order: "invalid"}); err == nil || !strings.Contains(err.Error(), "--order") {
+		t.Fatalf("expected invalid --order error, got %v", err)
+	}
+
+	assertCriteriaOrder := func(sortBy, order string, want ...string) {
+		t.Helper()
+		var buf bytes.Buffer
+		if err := writeEvalScoresWithOptions(&buf, evalScoresOptions{
+			Sort:   sortBy,
+			Order:  order,
+			AsJSON: true,
+		}); err != nil {
+			t.Fatalf("sort=%s order=%s unexpected error: %v", sortBy, order, err)
+		}
+		var doc struct {
+			Scores []map[string]interface{} `json:"scores"`
+		}
+		if err := json.Unmarshal(buf.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if len(doc.Scores) != len(want) {
+			t.Fatalf("expected %d scores, got %d", len(want), len(doc.Scores))
+		}
+		for i, wID := range want {
+			if doc.Scores[i]["criteria_id"] != wID {
+				t.Fatalf("sort=%s order=%s idx=%d expected %s, got %v", sortBy, order, i, wID, doc.Scores[i]["criteria_id"])
+			}
+		}
+	}
+
+	assertCriteriaOrder("score", "asc", "cr-beta", "cr-gamma", "cr-alpha")
+	assertCriteriaOrder("runs", "ASC", "cr-gamma", "cr-alpha", "cr-beta")
+	assertCriteriaOrder("id", "desc", "cr-gamma", "cr-beta", "cr-alpha")
+}

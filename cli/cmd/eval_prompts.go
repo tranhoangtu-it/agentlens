@@ -57,6 +57,7 @@ var (
 	evalScoresMaxAvg    float64
 	evalScoresMinRuns   int
 	evalScoresSort      string
+	evalScoresOrder     string
 	evalScoresLimit     int
 	evalScoresFailBelow float64
 	evalScoresJSON      bool
@@ -125,6 +126,7 @@ var evalScoresCmd = &cobra.Command{
 			Search:     evalScoresSearch,
 			MinRuns:    evalScoresMinRuns,
 			Sort:       evalScoresSort,
+			Order:      evalScoresOrder,
 			Limit:      evalScoresLimit,
 			AsJSON:     evalScoresJSON,
 		}
@@ -229,6 +231,7 @@ func init() {
 	evalScoresCmd.Flags().Float64Var(&evalScoresMaxAvg, "max-avg", 0, "Only include criteria with avg_score <= value")
 	evalScoresCmd.Flags().IntVar(&evalScoresMinRuns, "min-runs", 0, "Only include criteria with run_count >= N")
 	evalScoresCmd.Flags().StringVar(&evalScoresSort, "sort", "", "Sort results by: score, runs, or id")
+	evalScoresCmd.Flags().StringVar(&evalScoresOrder, "order", "", "Sort order when --sort is set: asc or desc")
 	evalScoresCmd.Flags().IntVar(&evalScoresLimit, "limit", 0, "Maximum criteria rows to display (0 = all)")
 	evalScoresCmd.Flags().Float64Var(&evalScoresFailBelow, "fail-below", 0, "Exit non-zero if any matching avg_score is below threshold")
 	evalScoresCmd.Flags().BoolVar(&evalScoresJSON, "json", false, "Output raw JSON")
@@ -628,6 +631,7 @@ type evalScoresOptions struct {
 	MaxAvg     *float64
 	MinRuns    int
 	Sort       string
+	Order      string
 	Limit      int
 	FailBelow  *float64
 	AsJSON     bool
@@ -667,6 +671,11 @@ func writeEvalScoresWithOptions(w io.Writer, opts evalScoresOptions) error {
 	if err != nil {
 		return err
 	}
+	sortOrder, err := normalizeEvalSortOrder(opts.Order)
+	if err != nil {
+		return err
+	}
+	asc := sortOrder == "asc"
 	params := url.Values{}
 	if opts.CriteriaID != "" {
 		params.Set("criteria_id", opts.CriteriaID)
@@ -721,13 +730,23 @@ func writeEvalScoresWithOptions(w io.Writer, opts evalScoresOptions) error {
 				sI, _ := evalFloatVal(filtered[i], "avg_score")
 				sJ, _ := evalFloatVal(filtered[j], "avg_score")
 				if sI != sJ {
+					if asc {
+						return sI < sJ
+					}
 					return sI > sJ
 				}
 			case "runs":
 				rI, _ := evalFloatVal(filtered[i], "run_count")
 				rJ, _ := evalFloatVal(filtered[j], "run_count")
 				if rI != rJ {
+					if asc {
+						return rI < rJ
+					}
 					return rI > rJ
+				}
+			case "id":
+				if idI != idJ && sortOrder == "desc" {
+					return idI > idJ
 				}
 			}
 			return idI < idJ

@@ -97,7 +97,7 @@ agentlens autopsy <trace-id> [--run --provider openai --model o4-mini | --delete
 ```bash
 agentlens eval criteria [--agent=my-agent] [-q <search>] [--score-type=numeric|boolean] [--only-enabled] [--sort=id|name|agent|type] [--limit=50] [--json]
 agentlens eval runs [--criteria=cr-1] [--trace=tr-1] [--model=gpt-4o] [-q <search>] [--min-score=3.5] [--sort=score|created] [--order=asc|desc] [--fail-below=3.5] [--limit=50] [--json]
-agentlens eval scores [--criteria=cr-1] [-q <search>] [--min-avg=4.0] [--max-avg=4.8] [--min-runs=3] [--sort=score|runs|id] [--limit=10] [--fail-below=3.5] [--json]
+agentlens eval scores [--criteria=cr-1] [-q <search>] [--min-avg=4.0] [--max-avg=4.8] [--min-runs=3] [--sort=score|runs|id] [--order=asc|desc] [--limit=10] [--fail-below=3.5] [--json]
 agentlens eval run <trace-id>... --criteria cr-1 [--provider openai --model o4-mini] [--json]
 
 agentlens prompts list [-q <search>] [--sort=updated|version|name|id] [--limit=50] [--json]
