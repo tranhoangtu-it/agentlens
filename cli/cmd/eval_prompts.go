@@ -168,6 +168,7 @@ var (
 	promptsListSearch string
 	promptsListLimit  int
 	promptsListSort   string
+	promptsListOrder  string
 	promptsListJSON   bool
 
 	promptsShowVersion int
@@ -184,7 +185,13 @@ var promptsListCmd = &cobra.Command{
 	Short: "List prompt templates",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writePromptsListWithSort(os.Stdout, promptsListSearch, promptsListLimit, promptsListSort, promptsListJSON)
+		return writePromptsListWithSortAndOrder(os.Stdout, promptsListOptions{
+			Search: promptsListSearch,
+			Limit:  promptsListLimit,
+			Sort:   promptsListSort,
+			Order:  promptsListOrder,
+			AsJSON: promptsListJSON,
+		})
 	},
 }
 
@@ -253,6 +260,7 @@ func init() {
 	promptsListCmd.Flags().StringVarP(&promptsListSearch, "search", "q", "", "Filter prompt templates by ID, name, or description")
 	promptsListCmd.Flags().IntVar(&promptsListLimit, "limit", 0, "Maximum prompt templates to display (0 = unlimited)")
 	promptsListCmd.Flags().StringVar(&promptsListSort, "sort", "", "Sort prompt templates by: updated, version, name, or id")
+	promptsListCmd.Flags().StringVar(&promptsListOrder, "order", "", "Sort order when --sort is set: asc or desc")
 	promptsListCmd.Flags().BoolVar(&promptsListJSON, "json", false, "Output raw JSON")
 
 	promptsShowCmd.Flags().IntVar(&promptsShowVersion, "version", 0, "Show a specific version number")
@@ -856,35 +864,56 @@ func normalizePromptsSortField(raw string) (string, error) {
 	}
 }
 
+type promptsListOptions struct {
+	Search string
+	Limit  int
+	Sort   string
+	Order  string
+	AsJSON bool
+}
+
 func writePromptsList(w io.Writer, asJSON bool) error {
-	return writePromptsListWithSort(w, "", 0, "", asJSON)
+	return writePromptsListWithSortAndOrder(w, promptsListOptions{AsJSON: asJSON})
 }
 
 func writePromptsListWithOptions(w io.Writer, search string, limit int, asJSON bool) error {
-	return writePromptsListWithSort(w, search, limit, "", asJSON)
+	return writePromptsListWithSortAndOrder(w, promptsListOptions{Search: search, Limit: limit, AsJSON: asJSON})
 }
 
 func writePromptsListWithSort(w io.Writer, search string, limit int, sortBy string, asJSON bool) error {
-	if limit < 0 {
-		return fmt.Errorf("--limit must be non-negative, got %d", limit)
+	return writePromptsListWithSortAndOrder(w, promptsListOptions{
+		Search: search,
+		Limit:  limit,
+		Sort:   sortBy,
+		AsJSON: asJSON,
+	})
+}
+
+func writePromptsListWithSortAndOrder(w io.Writer, opts promptsListOptions) error {
+	if opts.Limit < 0 {
+		return fmt.Errorf("--limit must be non-negative, got %d", opts.Limit)
 	}
-	sortKey, err := normalizePromptsSortField(sortBy)
+	sortKey, err := normalizePromptsSortField(opts.Sort)
+	if err != nil {
+		return err
+	}
+	sortOrder, err := normalizeEvalSortOrder(opts.Order)
 	if err != nil {
 		return err
 	}
 	params := url.Values{}
-	wantSearch := strings.ToLower(strings.TrimSpace(search))
-	if search != "" {
-		params.Set("q", search)
+	wantSearch := strings.ToLower(strings.TrimSpace(opts.Search))
+	if opts.Search != "" {
+		params.Set("q", opts.Search)
 	}
-	if limit > 0 {
-		params.Set("limit", strconv.Itoa(limit))
+	if opts.Limit > 0 {
+		params.Set("limit", strconv.Itoa(opts.Limit))
 	}
 	body, err := doJSONRequest(http.MethodGet, "/api/prompts", params, nil)
 	if err != nil {
 		return err
 	}
-	if asJSON && wantSearch == "" && limit == 0 && sortKey == "" {
+	if opts.AsJSON && wantSearch == "" && opts.Limit == 0 && sortKey == "" {
 		return printRawJSON(w, body)
 	}
 	var payload struct {
@@ -909,32 +938,50 @@ func writePromptsListWithSort(w io.Writer, search string, limit int, sortBy stri
 	if sortKey != "" {
 		sort.SliceStable(prompts, func(i, j int) bool {
 			idI, idJ := strVal(prompts[i], "id"), strVal(prompts[j], "id")
+			asc := sortOrder == "asc"
+			if sortOrder == "" {
+				asc = sortKey == "name" || sortKey == "id"
+			}
 			switch sortKey {
 			case "updated":
 				ui, uj := strVal(prompts[i], "updated_at"), strVal(prompts[j], "updated_at")
 				if ui != uj {
+					if asc {
+						return ui < uj
+					}
 					return ui > uj
 				}
 			case "version":
 				vi, _ := evalFloatVal(prompts[i], "latest_version")
 				vj, _ := evalFloatVal(prompts[j], "latest_version")
 				if vi != vj {
+					if asc {
+						return vi < vj
+					}
 					return vi > vj
 				}
 			case "name":
 				ni, nj := strings.ToLower(strVal(prompts[i], "name")), strings.ToLower(strVal(prompts[j], "name"))
 				if ni != nj {
-					return ni < nj
+					if asc {
+						return ni < nj
+					}
+					return ni > nj
 				}
+			case "id":
+				if asc {
+					return strings.ToLower(idI) < strings.ToLower(idJ)
+				}
+				return strings.ToLower(idI) > strings.ToLower(idJ)
 			}
 			return idI < idJ
 		})
 	}
-	if limit > 0 && len(prompts) > limit {
-		prompts = prompts[:limit]
+	if opts.Limit > 0 && len(prompts) > opts.Limit {
+		prompts = prompts[:opts.Limit]
 	}
 	out := &output.Writer{Out: w, Err: os.Stderr}
-	if asJSON {
+	if opts.AsJSON {
 		return out.PrintJSON(map[string]interface{}{
 			"prompts": prompts,
 			"total":   len(prompts),

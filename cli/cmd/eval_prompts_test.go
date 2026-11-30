@@ -814,3 +814,54 @@ func TestEvalScoresOrderAscAndValidation(t *testing.T) {
 	assertCriteriaOrder("runs", "ASC", "cr-gamma", "cr-alpha", "cr-beta")
 	assertCriteriaOrder("id", "desc", "cr-gamma", "cr-beta", "cr-alpha")
 }
+
+func TestPromptsListOrderAndValidation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/prompts" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"prompts":[
+			{"id":"pr-b","name":"Zeta System","latest_version":3,"updated_at":"2026-11-28T10:00:00Z"},
+			{"id":"pr-a","name":"Alpha Planner","latest_version":12,"updated_at":"2026-11-29T12:00:00Z"},
+			{"id":"pr-c","name":"Beta Reviewer","latest_version":5,"updated_at":"2026-11-29T08:00:00Z"}
+		]}`))
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	if err := writePromptsListWithSortAndOrder(&bytes.Buffer{}, promptsListOptions{Sort: "version", Order: "bogus"}); err == nil || !strings.Contains(err.Error(), "--order") {
+		t.Fatalf("expected invalid --order error, got %v", err)
+	}
+
+	assertPromptsOrder := func(sortBy, order string, want ...string) {
+		t.Helper()
+		var buf bytes.Buffer
+		if err := writePromptsListWithSortAndOrder(&buf, promptsListOptions{
+			Sort:   sortBy,
+			Order:  order,
+			AsJSON: true,
+		}); err != nil {
+			t.Fatalf("sort=%s order=%s unexpected error: %v", sortBy, order, err)
+		}
+		var doc struct {
+			Prompts []map[string]interface{} `json:"prompts"`
+		}
+		if err := json.Unmarshal(buf.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if len(doc.Prompts) != len(want) {
+			t.Fatalf("expected %d prompts, got %d", len(want), len(doc.Prompts))
+		}
+		for i, wID := range want {
+			if doc.Prompts[i]["id"] != wID {
+				t.Fatalf("sort=%s order=%s idx=%d expected %s, got %v", sortBy, order, i, wID, doc.Prompts[i]["id"])
+			}
+		}
+	}
+
+	assertPromptsOrder("version", "asc", "pr-b", "pr-c", "pr-a")
+	assertPromptsOrder("updated", "ASC", "pr-b", "pr-c", "pr-a")
+	assertPromptsOrder("name", "desc", "pr-b", "pr-c", "pr-a")
+	assertPromptsOrder("id", "desc", "pr-c", "pr-b", "pr-a")
+}

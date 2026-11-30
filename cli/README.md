@@ -100,7 +100,7 @@ agentlens eval runs [--criteria=cr-1] [--trace=tr-1] [--model=gpt-4o] [-q <searc
 agentlens eval scores [--criteria=cr-1] [-q <search>] [--min-avg=4.0] [--max-avg=4.8] [--min-runs=3] [--sort=score|runs|id] [--order=asc|desc] [--limit=10] [--fail-below=3.5] [--json]
 agentlens eval run <trace-id>... --criteria cr-1 [--provider openai --model o4-mini] [--json]
 
-agentlens prompts list [-q <search>] [--sort=updated|version|name|id] [--limit=50] [--json]
+agentlens prompts list [-q <search>] [--sort=updated|version|name|id] [--order=asc|desc] [--limit=50] [--json]
 agentlens prompts show <prompt-id> [--version=2] [--json]
 agentlens prompts diff <prompt-id> --v1 1 --v2 2 [--json]
 ```
