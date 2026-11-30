@@ -640,3 +640,55 @@ func TestAlertsListMetricAndSearchFilters(t *testing.T) {
 		t.Fatalf("unexpected search-filtered alerts: %+v", searchDoc)
 	}
 }
+
+func TestAlertsListSortAndOrder(t *testing.T) {
+	if err := writeAlertsListWithFilter(&bytes.Buffer{}, alertsListOptions{Sort: "bogus"}); err == nil {
+		t.Fatal("expected error for invalid alerts list --sort")
+	}
+	if err := writeAlertsListWithFilter(&bytes.Buffer{}, alertsListOptions{Order: "sideways"}); err == nil {
+		t.Fatal("expected error for invalid alerts list --order")
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"total": 3,
+			"alerts": [
+				{"id":"al-1","agent_name":"zeta","metric":"cost","severity":"low","created_at":"2026-11-30T10:00:00Z","resolved":false,"message":"Low spike"},
+				{"id":"al-2","agent_name":"alpha","metric":"latency","severity":"critical","created_at":"2026-11-30T11:00:00Z","resolved":false,"message":"Critical timeout"},
+				{"id":"al-3","agent_name":"mid","metric":"error_rate","severity":"high","created_at":"2026-11-30T09:00:00Z","resolved":false,"message":"High errors"}
+			]
+		}`))
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	var sevBuf bytes.Buffer
+	if err := writeAlertsListWithFilter(&sevBuf, alertsListOptions{Sort: "severity", Order: "desc", AsJSON: true}); err != nil {
+		t.Fatal(err)
+	}
+	var sevDoc struct {
+		Total  int                      `json:"total"`
+		Alerts []map[string]interface{} `json:"alerts"`
+	}
+	if err := json.Unmarshal(sevBuf.Bytes(), &sevDoc); err != nil {
+		t.Fatal(err)
+	}
+	if sevDoc.Total != 3 || sevDoc.Alerts[0]["id"] != "al-2" || sevDoc.Alerts[1]["id"] != "al-3" || sevDoc.Alerts[2]["id"] != "al-1" {
+		t.Fatalf("unexpected severity-sorted alerts: %+v", sevDoc.Alerts)
+	}
+
+	var agentBuf bytes.Buffer
+	if err := writeAlertsListWithFilter(&agentBuf, alertsListOptions{Sort: "agent", Order: "asc", AsJSON: true}); err != nil {
+		t.Fatal(err)
+	}
+	var agentDoc struct {
+		Alerts []map[string]interface{} `json:"alerts"`
+	}
+	if err := json.Unmarshal(agentBuf.Bytes(), &agentDoc); err != nil {
+		t.Fatal(err)
+	}
+	if agentDoc.Alerts[0]["id"] != "al-2" || agentDoc.Alerts[1]["id"] != "al-3" || agentDoc.Alerts[2]["id"] != "al-1" {
+		t.Fatalf("unexpected agent-sorted alerts: %+v", agentDoc.Alerts)
+	}
+}

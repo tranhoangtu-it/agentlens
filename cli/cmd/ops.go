@@ -377,6 +377,8 @@ var (
 	alertsListSeverity         string
 	alertsListMetric           string
 	alertsListSearch           string
+	alertsListSort             string
+	alertsListOrder            string
 	alertsListUnresolved       bool
 	alertsListLimit            int
 	alertsListOffset           int
@@ -405,6 +407,8 @@ var alertsListCmd = &cobra.Command{
 			Severity:       alertsListSeverity,
 			Metric:         alertsListMetric,
 			Search:         alertsListSearch,
+			Sort:           alertsListSort,
+			Order:          alertsListOrder,
 			UnresolvedOnly: alertsListUnresolved,
 			Limit:          alertsListLimit,
 			Offset:         alertsListOffset,
@@ -460,6 +464,8 @@ func init() {
 	alertsListCmd.Flags().StringVar(&alertsListSeverity, "severity", "", "Filter alerts by severity (case-insensitive)")
 	alertsListCmd.Flags().StringVar(&alertsListMetric, "metric", "", "Filter alerts by metric (case-insensitive)")
 	alertsListCmd.Flags().StringVarP(&alertsListSearch, "search", "q", "", "Filter alerts by keyword across id, agent, metric, severity, or message")
+	alertsListCmd.Flags().StringVar(&alertsListSort, "sort", "", "Sort alerts by field: id, agent, metric, severity, or created_at")
+	alertsListCmd.Flags().StringVar(&alertsListOrder, "order", "", "Sort direction: asc or desc")
 	alertsListCmd.Flags().BoolVar(&alertsListUnresolved, "unresolved", false, "Only show unresolved alerts")
 	alertsListCmd.Flags().IntVar(&alertsListLimit, "limit", 50, "Maximum number of alerts")
 	alertsListCmd.Flags().IntVar(&alertsListOffset, "offset", 0, "Offset into alert results")
@@ -489,6 +495,8 @@ type alertsListOptions struct {
 	Severity       string
 	Metric         string
 	Search         string
+	Sort           string
+	Order          string
 	UnresolvedOnly bool
 	Limit          int
 	Offset         int
@@ -521,7 +529,30 @@ func alertMatchesSearch(a map[string]interface{}, needle string) bool {
 	return false
 }
 
+func alertSeverityRank(raw string) int {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "critical":
+		return 4
+	case "high":
+		return 3
+	case "warning", "medium":
+		return 2
+	case "info", "low":
+		return 1
+	default:
+		return 0
+	}
+}
+
 func writeAlertsListWithFilter(w io.Writer, opts alertsListOptions) error {
+	sortField, err := normalizeEvalSortField(opts.Sort, "id", "agent", "metric", "severity", "created_at")
+	if err != nil {
+		return err
+	}
+	normOrder, err := normalizeEvalSortOrder(opts.Order)
+	if err != nil {
+		return err
+	}
 	params := url.Values{}
 	if opts.Agent != "" {
 		params.Set("agent_name", opts.Agent)
@@ -542,7 +573,8 @@ func writeAlertsListWithFilter(w io.Writer, opts alertsListOptions) error {
 	severityFilter := strings.TrimSpace(opts.Severity)
 	metricFilter := strings.TrimSpace(opts.Metric)
 	searchFilter := strings.ToLower(strings.TrimSpace(opts.Search))
-	hasClientFilter := severityFilter != "" || metricFilter != "" || searchFilter != ""
+	hasSort := sortField != "" || normOrder != ""
+	hasClientFilter := severityFilter != "" || metricFilter != "" || searchFilter != "" || hasSort
 	if opts.AsJSON && !hasClientFilter && !opts.ExitCode {
 		return printRawJSON(w, body)
 	}
@@ -558,7 +590,7 @@ func writeAlertsListWithFilter(w io.Writer, opts alertsListOptions) error {
 		return nil
 	}
 	filtered := payload.Alerts
-	if hasClientFilter {
+	if severityFilter != "" || metricFilter != "" || searchFilter != "" {
 		filtered = make([]map[string]interface{}, 0, len(payload.Alerts))
 		for _, a := range payload.Alerts {
 			if severityFilter != "" && !strings.EqualFold(strVal(a, "severity"), severityFilter) {
@@ -572,6 +604,50 @@ func writeAlertsListWithFilter(w io.Writer, opts alertsListOptions) error {
 			}
 			filtered = append(filtered, a)
 		}
+	} else {
+		filtered = append([]map[string]interface{}(nil), payload.Alerts...)
+	}
+	if hasSort {
+		if sortField == "" {
+			sortField = "id"
+		}
+		asc := normOrder != "desc"
+		if normOrder == "" && (sortField == "severity" || sortField == "created_at") {
+			asc = false
+		}
+		sortKeys := map[string]string{
+			"id":         "id",
+			"agent":      "agent_name",
+			"metric":     "metric",
+			"created_at": "created_at",
+		}
+		sort.SliceStable(filtered, func(i, j int) bool {
+			if sortField == "severity" {
+				ri, rj := alertSeverityRank(strVal(filtered[i], "severity")), alertSeverityRank(strVal(filtered[j], "severity"))
+				if ri != rj {
+					if asc {
+						return ri < rj
+					}
+					return ri > rj
+				}
+			} else {
+				key := sortKeys[sortField]
+				vi := strings.ToLower(strVal(filtered[i], key))
+				vj := strings.ToLower(strVal(filtered[j], key))
+				if vi != vj {
+					if asc {
+						return vi < vj
+					}
+					return vi > vj
+				}
+			}
+			idi := strings.ToLower(strVal(filtered[i], "id"))
+			idj := strings.ToLower(strVal(filtered[j], "id"))
+			if asc {
+				return idi < idj
+			}
+			return idi > idj
+		})
 	}
 	out := &output.Writer{Out: w, Err: os.Stderr}
 	if opts.AsJSON {
