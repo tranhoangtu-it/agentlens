@@ -49,7 +49,9 @@ var (
 	evalRunsJSON      bool
 
 	evalScoresCriteria  string
+	evalScoresSearch    string
 	evalScoresMinAvg    float64
+	evalScoresMaxAvg    float64
 	evalScoresMinRuns   int
 	evalScoresSort      string
 	evalScoresLimit     int
@@ -114,6 +116,7 @@ var evalScoresCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		opts := evalScoresOptions{
 			CriteriaID: evalScoresCriteria,
+			Search:     evalScoresSearch,
 			MinRuns:    evalScoresMinRuns,
 			Sort:       evalScoresSort,
 			Limit:      evalScoresLimit,
@@ -122,6 +125,10 @@ var evalScoresCmd = &cobra.Command{
 		if cmd.Flags().Changed("min-avg") {
 			v := evalScoresMinAvg
 			opts.MinAvg = &v
+		}
+		if cmd.Flags().Changed("max-avg") {
+			v := evalScoresMaxAvg
+			opts.MaxAvg = &v
 		}
 		if cmd.Flags().Changed("fail-below") {
 			v := evalScoresFailBelow
@@ -208,7 +215,9 @@ func init() {
 	evalRunsCmd.Flags().BoolVar(&evalRunsJSON, "json", false, "Output raw JSON")
 
 	evalScoresCmd.Flags().StringVar(&evalScoresCriteria, "criteria", "", "Filter by criteria ID")
+	evalScoresCmd.Flags().StringVarP(&evalScoresSearch, "search", "q", "", "Filter rows by criteria ID substring")
 	evalScoresCmd.Flags().Float64Var(&evalScoresMinAvg, "min-avg", 0, "Only include criteria with avg_score >= value")
+	evalScoresCmd.Flags().Float64Var(&evalScoresMaxAvg, "max-avg", 0, "Only include criteria with avg_score <= value")
 	evalScoresCmd.Flags().IntVar(&evalScoresMinRuns, "min-runs", 0, "Only include criteria with run_count >= N")
 	evalScoresCmd.Flags().StringVar(&evalScoresSort, "sort", "", "Sort results by: score, runs, or id")
 	evalScoresCmd.Flags().IntVar(&evalScoresLimit, "limit", 0, "Maximum criteria rows to display (0 = all)")
@@ -546,7 +555,9 @@ func writeEvalRunsWithOptions(w io.Writer, opts evalRunsOptions) error {
 
 type evalScoresOptions struct {
 	CriteriaID string
+	Search     string
 	MinAvg     *float64
+	MaxAvg     *float64
 	MinRuns    int
 	Sort       string
 	Limit      int
@@ -572,6 +583,18 @@ func writeEvalScoresWithOptions(w io.Writer, opts evalScoresOptions) error {
 	if opts.Limit < 0 {
 		return fmt.Errorf("--limit must be non-negative")
 	}
+	if opts.MinAvg != nil && (math.IsNaN(*opts.MinAvg) || math.IsInf(*opts.MinAvg, 0)) {
+		return fmt.Errorf("--min-avg must be a finite number")
+	}
+	if opts.MaxAvg != nil && (math.IsNaN(*opts.MaxAvg) || math.IsInf(*opts.MaxAvg, 0)) {
+		return fmt.Errorf("--max-avg must be a finite number")
+	}
+	if opts.FailBelow != nil && (math.IsNaN(*opts.FailBelow) || math.IsInf(*opts.FailBelow, 0)) {
+		return fmt.Errorf("--fail-below must be a finite number")
+	}
+	if opts.MinAvg != nil && opts.MaxAvg != nil && *opts.MinAvg > *opts.MaxAvg {
+		return fmt.Errorf("--min-avg (%.2f) must be <= --max-avg (%.2f)", *opts.MinAvg, *opts.MaxAvg)
+	}
 	sortField, err := normalizeEvalScoresSort(opts.Sort)
 	if err != nil {
 		return err
@@ -595,14 +618,19 @@ func writeEvalScoresWithOptions(w io.Writer, opts evalScoresOptions) error {
 		return nil
 	}
 
+	wantSearch := strings.ToLower(strings.TrimSpace(opts.Search))
 	filtered := make([]map[string]interface{}, 0, len(payload.Scores))
 	belowThreshold := false
 	for _, s := range payload.Scores {
-		if opts.MinAvg != nil {
-			avg, ok := evalFloatVal(s, "avg_score")
-			if !ok || avg < *opts.MinAvg {
-				continue
-			}
+		if wantSearch != "" && !strings.Contains(strings.ToLower(strVal(s, "criteria_id")), wantSearch) {
+			continue
+		}
+		avg, hasAvg := evalFloatVal(s, "avg_score")
+		if opts.MinAvg != nil && (!hasAvg || avg < *opts.MinAvg) {
+			continue
+		}
+		if opts.MaxAvg != nil && (!hasAvg || avg > *opts.MaxAvg) {
+			continue
 		}
 		if opts.MinRuns > 0 {
 			rc, ok := evalFloatVal(s, "run_count")
@@ -610,10 +638,8 @@ func writeEvalScoresWithOptions(w io.Writer, opts evalScoresOptions) error {
 				continue
 			}
 		}
-		if opts.FailBelow != nil {
-			if avg, ok := evalFloatVal(s, "avg_score"); ok && avg < *opts.FailBelow {
-				belowThreshold = true
-			}
+		if opts.FailBelow != nil && hasAvg && avg < *opts.FailBelow {
+			belowThreshold = true
 		}
 		filtered = append(filtered, s)
 	}

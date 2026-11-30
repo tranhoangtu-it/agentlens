@@ -379,6 +379,49 @@ func TestEvalScoresSortAndLimit(t *testing.T) {
 	}
 }
 
+func TestEvalScoresSearchAndMaxAvg(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"scores":[
+			{"criteria_id":"safety-pii","avg_score":2.4,"run_count":5},
+			{"criteria_id":"safety-jailbreak","avg_score":4.2,"run_count":8},
+			{"criteria_id":"safety-perfect","avg_score":4.9,"run_count":4},
+			{"criteria_id":"style-clarity","avg_score":3.1,"run_count":6}
+		]}`))
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	minLo, maxHi := 4.5, 2.0
+	if err := writeEvalScoresWithOptions(&bytes.Buffer{}, evalScoresOptions{
+		MinAvg: &minLo,
+		MaxAvg: &maxHi,
+	}); err == nil {
+		t.Fatal("expected error when --min-avg > --max-avg")
+	}
+
+	minBand, maxBand := 2.0, 4.5
+	var bandBuf bytes.Buffer
+	if err := writeEvalScoresWithOptions(&bandBuf, evalScoresOptions{
+		Search: "SAFETY",
+		MinAvg: &minBand,
+		MaxAvg: &maxBand,
+		Sort:   "score",
+		AsJSON: true,
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var doc struct {
+		Scores []map[string]interface{} `json:"scores"`
+	}
+	if err := json.Unmarshal(bandBuf.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Scores) != 2 || doc.Scores[0]["criteria_id"] != "safety-jailbreak" || doc.Scores[1]["criteria_id"] != "safety-pii" {
+		t.Fatalf("expected [safety-jailbreak, safety-pii] after --search SAFETY + [2.0, 4.5], got %+v", doc.Scores)
+	}
+}
+
 func TestEvalRunsSortJSONAndFailBelowGate(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/eval/runs" {
