@@ -614,6 +614,57 @@ func TestEvalCriteriaSort(t *testing.T) {
 	assertOrder("type", 0, "cr-a", "cr-c", "cr-b")
 }
 
+func TestEvalCriteriaOrderDescAndValidation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/eval/criteria" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"criteria":[
+			{"id":"cr-b","name":"zeta style","score_type":"numeric","agent_name":"reviewer","enabled":true},
+			{"id":"cr-c","name":"Beta clarity","score_type":"boolean","agent_name":"planner","enabled":true},
+			{"id":"cr-a","name":"alpha safety","score_type":"boolean","agent_name":"Coder","enabled":true}
+		]}`))
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	if err := writeEvalCriteriaWithFilter(&bytes.Buffer{}, evalCriteriaOptions{Sort: "name", Order: "bogus"}); err == nil || !strings.Contains(err.Error(), "--order") {
+		t.Fatalf("expected invalid --order error, got %v", err)
+	}
+
+	assertCriteriaOrder := func(sortBy, order string, wantIDs ...string) {
+		t.Helper()
+		var buf bytes.Buffer
+		if err := writeEvalCriteriaWithFilter(&buf, evalCriteriaOptions{
+			Sort:   sortBy,
+			Order:  order,
+			AsJSON: true,
+		}); err != nil {
+			t.Fatalf("sort=%s order=%s unexpected error: %v", sortBy, order, err)
+		}
+		var doc struct {
+			Criteria []map[string]interface{} `json:"criteria"`
+		}
+		if err := json.Unmarshal(buf.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if len(doc.Criteria) != len(wantIDs) {
+			t.Fatalf("expected %d criteria, got %d", len(wantIDs), len(doc.Criteria))
+		}
+		for i, want := range wantIDs {
+			if doc.Criteria[i]["id"] != want {
+				t.Fatalf("sort=%s order=%s idx=%d expected %s, got %v", sortBy, order, i, want, doc.Criteria[i]["id"])
+			}
+		}
+	}
+
+	assertCriteriaOrder("name", "desc", "cr-b", "cr-c", "cr-a")
+	assertCriteriaOrder("agent", "DESC", "cr-b", "cr-c", "cr-a")
+	assertCriteriaOrder("type", "desc", "cr-b", "cr-a", "cr-c")
+	assertCriteriaOrder("id", "asc", "cr-a", "cr-b", "cr-c")
+}
+
 func TestEvalRunsSearch(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/eval/runs" {

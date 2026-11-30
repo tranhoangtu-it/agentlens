@@ -36,6 +36,7 @@ var (
 	evalCriteriaScoreType   string
 	evalCriteriaOnlyEnabled bool
 	evalCriteriaSort        string
+	evalCriteriaOrder       string
 	evalCriteriaLimit       int
 	evalCriteriaJSON        bool
 
@@ -79,6 +80,7 @@ var evalCriteriaCmd = &cobra.Command{
 			ScoreType:   evalCriteriaScoreType,
 			OnlyEnabled: evalCriteriaOnlyEnabled,
 			Sort:        evalCriteriaSort,
+			Order:       evalCriteriaOrder,
 			Limit:       evalCriteriaLimit,
 			AsJSON:      evalCriteriaJSON,
 		})
@@ -210,6 +212,7 @@ func init() {
 	evalCriteriaCmd.Flags().StringVar(&evalCriteriaScoreType, "score-type", "", "Filter by score_type (e.g. numeric, boolean)")
 	evalCriteriaCmd.Flags().BoolVar(&evalCriteriaOnlyEnabled, "only-enabled", false, "Show only enabled criteria")
 	evalCriteriaCmd.Flags().StringVar(&evalCriteriaSort, "sort", "", "Sort criteria by field: id, name, agent, or type")
+	evalCriteriaCmd.Flags().StringVar(&evalCriteriaOrder, "order", "", "Sort order when --sort is set: asc or desc")
 	evalCriteriaCmd.Flags().IntVar(&evalCriteriaLimit, "limit", 0, "Maximum number of criteria to display (0 = unlimited)")
 	evalCriteriaCmd.Flags().BoolVar(&evalCriteriaJSON, "json", false, "Output raw JSON")
 
@@ -306,6 +309,7 @@ type evalCriteriaOptions struct {
 	ScoreType   string
 	OnlyEnabled bool
 	Sort        string
+	Order       string
 	Limit       int
 	AsJSON      bool
 }
@@ -330,6 +334,10 @@ func writeEvalCriteriaWithFilter(w io.Writer, opts evalCriteriaOptions) error {
 	if err != nil {
 		return err
 	}
+	sortOrder, err := normalizeEvalSortOrder(opts.Order)
+	if err != nil {
+		return err
+	}
 	wantSearch := strings.ToLower(strings.TrimSpace(opts.Search))
 	wantScoreType := strings.TrimSpace(opts.ScoreType)
 	params := url.Values{}
@@ -343,7 +351,7 @@ func writeEvalCriteriaWithFilter(w io.Writer, opts evalCriteriaOptions) error {
 	if err != nil {
 		return err
 	}
-	if opts.AsJSON && !opts.OnlyEnabled && wantSearch == "" && wantScoreType == "" && sortField == "" && opts.Limit == 0 {
+	if opts.AsJSON && !opts.OnlyEnabled && wantSearch == "" && wantScoreType == "" && sortField == "" && sortOrder == "" && opts.Limit == 0 {
 		return printRawJSON(w, body)
 	}
 	var payload struct {
@@ -389,6 +397,9 @@ func writeEvalCriteriaWithFilter(w io.Writer, opts evalCriteriaOptions) error {
 			vi := strings.ToLower(strVal(criteria[i], jsonKey))
 			vj := strings.ToLower(strVal(criteria[j], jsonKey))
 			if vi != vj {
+				if sortOrder == "desc" {
+					return vi > vj
+				}
 				return vi < vj
 			}
 			return strings.ToLower(strVal(criteria[i], "id")) < strings.ToLower(strVal(criteria[j], "id"))
