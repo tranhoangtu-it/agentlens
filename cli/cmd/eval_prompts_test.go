@@ -613,3 +613,50 @@ func TestEvalCriteriaSort(t *testing.T) {
 	assertOrder("agent", 0, "cr-a", "cr-c", "cr-b")
 	assertOrder("type", 0, "cr-a", "cr-c", "cr-b")
 }
+
+func TestEvalRunsSearch(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/eval/runs" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"runs":[
+			{"id":"run-1","trace_id":"tr-alpha","criteria_id":"cr-safe","llm_model":"claude-sonnet-4","score":4.8,"reasoning":"Followed tool schema and guarded PII"},
+			{"id":"run-2","trace_id":"tr-beta","criteria_id":"cr-latency","model":"gpt-4o-mini","score":2.9,"reasoning":"Timed out retrying timeout fallback"}
+		]}`))
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	var buf bytes.Buffer
+	if err := writeEvalRunsWithOptions(&buf, evalRunsOptions{
+		Search: "PII",
+		AsJSON: true,
+	}); err != nil {
+		t.Fatalf("search unexpected error: %v", err)
+	}
+	var doc struct {
+		Runs  []map[string]interface{} `json:"runs"`
+		Total int                      `json:"total"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Total != 1 || len(doc.Runs) != 1 || doc.Runs[0]["id"] != "run-1" {
+		t.Fatalf("expected run-1 matching PII, got %+v", doc)
+	}
+
+	var modelBuf bytes.Buffer
+	if err := writeEvalRunsWithOptions(&modelBuf, evalRunsOptions{
+		Search: "gpt-4o",
+		AsJSON: true,
+	}); err != nil {
+		t.Fatalf("model search unexpected error: %v", err)
+	}
+	if err := json.Unmarshal(modelBuf.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Total != 1 || len(doc.Runs) != 1 || doc.Runs[0]["id"] != "run-2" {
+		t.Fatalf("expected run-2 matching gpt-4o, got %+v", doc)
+	}
+}

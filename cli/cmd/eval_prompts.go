@@ -42,6 +42,7 @@ var (
 	evalRunsCriteria  string
 	evalRunsTrace     string
 	evalRunsModel     string
+	evalRunsSearch    string
 	evalRunsMinScore  float64
 	evalRunsMaxScore  float64
 	evalRunsLimit     int
@@ -91,6 +92,7 @@ var evalRunsCmd = &cobra.Command{
 			CriteriaID: evalRunsCriteria,
 			TraceID:    evalRunsTrace,
 			Model:      evalRunsModel,
+			Search:     evalRunsSearch,
 			Limit:      evalRunsLimit,
 			Sort:       evalRunsSort,
 			AsJSON:     evalRunsJSON,
@@ -210,6 +212,7 @@ func init() {
 	evalRunsCmd.Flags().StringVar(&evalRunsCriteria, "criteria", "", "Filter by criteria ID")
 	evalRunsCmd.Flags().StringVar(&evalRunsTrace, "trace", "", "Filter by trace ID")
 	evalRunsCmd.Flags().StringVar(&evalRunsModel, "model", "", "Filter by LLM judge model")
+	evalRunsCmd.Flags().StringVarP(&evalRunsSearch, "search", "q", "", "Filter runs by keyword across id, trace, criteria, model, and reasoning")
 	evalRunsCmd.Flags().Float64Var(&evalRunsMinScore, "min-score", 0, "Minimum score (inclusive)")
 	evalRunsCmd.Flags().Float64Var(&evalRunsMaxScore, "max-score", 0, "Maximum score (inclusive)")
 	evalRunsCmd.Flags().IntVar(&evalRunsLimit, "limit", 50, "Maximum number of runs")
@@ -417,6 +420,7 @@ type evalRunsOptions struct {
 	CriteriaID string
 	TraceID    string
 	Model      string
+	Search     string
 	MinScore   *float64
 	MaxScore   *float64
 	Limit      int
@@ -500,6 +504,7 @@ func writeEvalRunsWithOptions(w io.Writer, opts evalRunsOptions) error {
 		return nil
 	}
 	wantModel := strings.ToLower(strings.TrimSpace(opts.Model))
+	wantSearch := strings.ToLower(strings.TrimSpace(opts.Search))
 	runs := make([]map[string]interface{}, 0, len(payload.Runs))
 	belowThreshold := false
 	for _, r := range payload.Runs {
@@ -509,6 +514,19 @@ func writeEvalRunsWithOptions(w io.Writer, opts evalRunsOptions) error {
 				rm = strings.ToLower(strVal(r, "model"))
 			}
 			if !strings.Contains(rm, wantModel) {
+				continue
+			}
+		}
+		if wantSearch != "" {
+			hay := strings.ToLower(strings.Join([]string{
+				strVal(r, "id"),
+				strVal(r, "trace_id"),
+				strVal(r, "criteria_id"),
+				strVal(r, "llm_model"),
+				strVal(r, "model"),
+				strVal(r, "reasoning"),
+			}, " "))
+			if !strings.Contains(hay, wantSearch) {
 				continue
 			}
 		}
