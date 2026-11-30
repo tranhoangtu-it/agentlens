@@ -236,3 +236,48 @@ func TestReplayListSortJSONAndModificationsFile(t *testing.T) {
 		t.Fatal("expected error when --modifications-file does not exist")
 	}
 }
+
+func TestReplayListOrderAndValidation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && r.URL.Path == "/api/traces/tr-1/replay-sessions" {
+			_, _ = w.Write([]byte(`{"sessions":[{"id":"rs-2","trace_id":"tr-1","name":"Beta run","created_at":"2026-11-29T01:00:00Z"},{"id":"rs-1","trace_id":"tr-1","name":"Alpha run","created_at":"2026-11-29T00:00:00Z"},{"id":"rs-3","trace_id":"tr-1","name":"Zeta run","created_at":"2026-11-29T02:00:00Z"}]}`))
+			return
+		}
+		t.Fatalf("unexpected %s %s", r.Method, r.URL.String())
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	var nameDescBuf bytes.Buffer
+	if err := writeReplayListWithSortAndOrder(&nameDescBuf, "tr-1", "", 0, "name", "desc", true); err != nil {
+		t.Fatal(err)
+	}
+	var nameDesc struct {
+		Sessions []map[string]interface{} `json:"sessions"`
+	}
+	if err := json.Unmarshal(nameDescBuf.Bytes(), &nameDesc); err != nil {
+		t.Fatalf("invalid JSON: %v\n%s", err, nameDescBuf.String())
+	}
+	if len(nameDesc.Sessions) != 3 || nameDesc.Sessions[0]["id"] != "rs-3" || nameDesc.Sessions[2]["id"] != "rs-1" {
+		t.Fatalf("expected Zeta -> Beta -> Alpha for --sort name --order desc, got %+v", nameDesc.Sessions)
+	}
+
+	var createdAscBuf bytes.Buffer
+	if err := writeReplayListWithSortAndOrder(&createdAscBuf, "tr-1", "", 0, "created", "ASC", true); err != nil {
+		t.Fatal(err)
+	}
+	var createdAsc struct {
+		Sessions []map[string]interface{} `json:"sessions"`
+	}
+	if err := json.Unmarshal(createdAscBuf.Bytes(), &createdAsc); err != nil {
+		t.Fatalf("invalid JSON: %v\n%s", err, createdAscBuf.String())
+	}
+	if len(createdAsc.Sessions) != 3 || createdAsc.Sessions[0]["id"] != "rs-1" || createdAsc.Sessions[2]["id"] != "rs-3" {
+		t.Fatalf("expected oldest rs-1 first for --sort created --order ASC, got %+v", createdAsc.Sessions)
+	}
+
+	if err := writeReplayListWithSortAndOrder(&bytes.Buffer{}, "tr-1", "", 0, "created", "sideways", false); err == nil {
+		t.Fatal("expected error for invalid --order")
+	}
+}

@@ -108,7 +108,7 @@ agentlens prompts diff <prompt-id> --v1 1 --v2 2 [--json]
 ### Replay Sandbox Sessions & LLM Settings
 
 ```bash
-agentlens replay list <trace-id> [--json]
+agentlens replay list <trace-id> [-q <search>] [--sort=created|name] [--order=asc|desc] [--limit=50] [--json]
 agentlens replay show <session-id> [--json]
 agentlens replay create <trace-id> --name "test run" --modifications '{"sp-1":{"input":"new prompt"}}' [--json]
 agentlens replay delete <session-id> [--json]

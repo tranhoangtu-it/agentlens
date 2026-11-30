@@ -27,6 +27,7 @@ var (
 	replayListSearch string
 	replayListLimit  int
 	replayListSort   string
+	replayListOrder  string
 	replayListJSON   bool
 
 	replayShowJSON bool
@@ -45,7 +46,7 @@ var replayListCmd = &cobra.Command{
 	Short: "List replay sessions for a trace",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writeReplayListWithSort(os.Stdout, args[0], replayListSearch, replayListLimit, replayListSort, replayListJSON)
+		return writeReplayListWithSortAndOrder(os.Stdout, args[0], replayListSearch, replayListLimit, replayListSort, replayListOrder, replayListJSON)
 	},
 }
 
@@ -114,7 +115,8 @@ func init() {
 	replayListCmd.Flags().StringVarP(&replayListSearch, "search", "q", "", "Filter replay sessions by ID, name, or notes")
 	replayListCmd.Flags().IntVar(&replayListLimit, "limit", 0, "Maximum number of replay sessions to display")
 	replayListCmd.Flags().StringVar(&replayListSort, "sort", "created", "Sort replay sessions by field (created|name)")
-	replayListCmd.Flags().BoolVar(&replayListJSON, "json", false, "Output JSON (honors --search, --limit, and --sort)")
+	replayListCmd.Flags().StringVar(&replayListOrder, "order", "", "Sort direction (asc|desc)")
+	replayListCmd.Flags().BoolVar(&replayListJSON, "json", false, "Output JSON (honors --search, --limit, --sort, and --order)")
 	replayShowCmd.Flags().BoolVar(&replayShowJSON, "json", false, "Output raw JSON")
 
 	replayCreateCmd.Flags().StringVar(&replayCreateName, "name", "Untitled replay", "Replay session name")
@@ -161,6 +163,10 @@ func writeReplayListWithOptions(w io.Writer, traceID, search string, limit int, 
 }
 
 func writeReplayListWithSort(w io.Writer, traceID, search string, limit int, sortBy string, asJSON bool) error {
+	return writeReplayListWithSortAndOrder(w, traceID, search, limit, sortBy, "", asJSON)
+}
+
+func writeReplayListWithSortAndOrder(w io.Writer, traceID, search string, limit int, sortBy, orderBy string, asJSON bool) error {
 	if strings.TrimSpace(traceID) == "" {
 		return fmt.Errorf("trace-id must not be empty")
 	}
@@ -168,6 +174,10 @@ func writeReplayListWithSort(w io.Writer, traceID, search string, limit int, sor
 		return fmt.Errorf("--limit must be non-negative, got %d", limit)
 	}
 	normSort, err := validateReplaySort(sortBy)
+	if err != nil {
+		return err
+	}
+	normOrder, err := normalizeEvalSortOrder(orderBy)
 	if err != nil {
 		return err
 	}
@@ -184,7 +194,7 @@ func writeReplayListWithSort(w io.Writer, traceID, search string, limit int, sor
 	if err != nil {
 		return err
 	}
-	if asJSON && wantSearch == "" && limit == 0 && normSort == "created" {
+	if asJSON && wantSearch == "" && limit == 0 && normSort == "created" && normOrder == "" {
 		return printRawJSON(w, body)
 	}
 	var payload struct {
@@ -206,18 +216,25 @@ func writeReplayListWithSort(w io.Writer, traceID, search string, limit int, sor
 		}
 		sessions = append(sessions, s)
 	}
+	asc := normOrder == "asc" || (normOrder == "" && normSort == "name")
 	sort.SliceStable(sessions, func(i, j int) bool {
 		if normSort == "name" {
 			na := strings.ToLower(strVal(sessions[i], "name"))
 			nb := strings.ToLower(strVal(sessions[j], "name"))
 			if na != nb {
-				return na < nb
+				if asc {
+					return na < nb
+				}
+				return na > nb
 			}
 			return strVal(sessions[i], "id") < strVal(sessions[j], "id")
 		}
 		ca := strVal(sessions[i], "created_at")
 		cb := strVal(sessions[j], "created_at")
 		if ca != cb {
+			if asc {
+				return ca < cb
+			}
 			return ca > cb
 		}
 		return strVal(sessions[i], "id") < strVal(sessions[j], "id")
