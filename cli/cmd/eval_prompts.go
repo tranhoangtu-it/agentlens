@@ -35,6 +35,7 @@ var (
 	evalCriteriaSearch      string
 	evalCriteriaScoreType   string
 	evalCriteriaOnlyEnabled bool
+	evalCriteriaSort        string
 	evalCriteriaLimit       int
 	evalCriteriaJSON        bool
 
@@ -74,6 +75,7 @@ var evalCriteriaCmd = &cobra.Command{
 			Search:      evalCriteriaSearch,
 			ScoreType:   evalCriteriaScoreType,
 			OnlyEnabled: evalCriteriaOnlyEnabled,
+			Sort:        evalCriteriaSort,
 			Limit:       evalCriteriaLimit,
 			AsJSON:      evalCriteriaJSON,
 		})
@@ -201,6 +203,7 @@ func init() {
 	evalCriteriaCmd.Flags().StringVarP(&evalCriteriaSearch, "search", "q", "", "Filter criteria by ID, name, or description substring")
 	evalCriteriaCmd.Flags().StringVar(&evalCriteriaScoreType, "score-type", "", "Filter by score_type (e.g. numeric, boolean)")
 	evalCriteriaCmd.Flags().BoolVar(&evalCriteriaOnlyEnabled, "only-enabled", false, "Show only enabled criteria")
+	evalCriteriaCmd.Flags().StringVar(&evalCriteriaSort, "sort", "", "Sort criteria by field: id, name, agent, or type")
 	evalCriteriaCmd.Flags().IntVar(&evalCriteriaLimit, "limit", 0, "Maximum number of criteria to display (0 = unlimited)")
 	evalCriteriaCmd.Flags().BoolVar(&evalCriteriaJSON, "json", false, "Output raw JSON")
 
@@ -293,6 +296,7 @@ type evalCriteriaOptions struct {
 	Search      string
 	ScoreType   string
 	OnlyEnabled bool
+	Sort        string
 	Limit       int
 	AsJSON      bool
 }
@@ -313,6 +317,10 @@ func writeEvalCriteriaWithFilter(w io.Writer, opts evalCriteriaOptions) error {
 	if opts.Limit < 0 {
 		return fmt.Errorf("--limit must be non-negative, got %d", opts.Limit)
 	}
+	sortField, err := normalizeEvalSortField(opts.Sort, "id", "name", "agent", "type")
+	if err != nil {
+		return err
+	}
 	wantSearch := strings.ToLower(strings.TrimSpace(opts.Search))
 	wantScoreType := strings.TrimSpace(opts.ScoreType)
 	params := url.Values{}
@@ -326,7 +334,7 @@ func writeEvalCriteriaWithFilter(w io.Writer, opts evalCriteriaOptions) error {
 	if err != nil {
 		return err
 	}
-	if opts.AsJSON && !opts.OnlyEnabled && wantSearch == "" && wantScoreType == "" && opts.Limit == 0 {
+	if opts.AsJSON && !opts.OnlyEnabled && wantSearch == "" && wantScoreType == "" && sortField == "" && opts.Limit == 0 {
 		return printRawJSON(w, body)
 	}
 	var payload struct {
@@ -359,6 +367,23 @@ func writeEvalCriteriaWithFilter(w io.Writer, opts evalCriteriaOptions) error {
 			}
 		}
 		criteria = append(criteria, c)
+	}
+	if sortField != "" {
+		sortKeys := map[string]string{
+			"id":    "id",
+			"name":  "name",
+			"agent": "agent_name",
+			"type":  "score_type",
+		}
+		jsonKey := sortKeys[sortField]
+		sort.SliceStable(criteria, func(i, j int) bool {
+			vi := strings.ToLower(strVal(criteria[i], jsonKey))
+			vj := strings.ToLower(strVal(criteria[j], jsonKey))
+			if vi != vj {
+				return vi < vj
+			}
+			return strings.ToLower(strVal(criteria[i], "id")) < strings.ToLower(strVal(criteria[j], "id"))
+		})
 	}
 	if opts.Limit > 0 && len(criteria) > opts.Limit {
 		criteria = criteria[:opts.Limit]

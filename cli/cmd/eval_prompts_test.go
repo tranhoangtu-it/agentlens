@@ -561,3 +561,55 @@ func TestEvalCriteriaSearchScoreTypeLimitAndJSON(t *testing.T) {
 		t.Fatalf("expected single matching criteria cr-1, got %+v", doc)
 	}
 }
+
+func TestEvalCriteriaSort(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/eval/criteria" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"criteria":[
+			{"id":"cr-b","name":"zeta style","score_type":"numeric","agent_name":"reviewer","enabled":true},
+			{"id":"cr-c","name":"Beta clarity","score_type":"boolean","agent_name":"planner","enabled":true},
+			{"id":"cr-a","name":"alpha safety","score_type":"boolean","agent_name":"Coder","enabled":true}
+		]}`))
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	if err := writeEvalCriteriaWithFilter(&bytes.Buffer{}, evalCriteriaOptions{Sort: "invalid"}); err == nil {
+		t.Fatal("expected error for invalid --sort")
+	}
+
+	assertOrder := func(sortBy string, limit int, wantIDs ...string) {
+		t.Helper()
+		var buf bytes.Buffer
+		if err := writeEvalCriteriaWithFilter(&buf, evalCriteriaOptions{
+			Sort:   sortBy,
+			Limit:  limit,
+			AsJSON: true,
+		}); err != nil {
+			t.Fatalf("sort=%s unexpected error: %v", sortBy, err)
+		}
+		var doc struct {
+			Criteria []map[string]interface{} `json:"criteria"`
+			Total    int                      `json:"total"`
+		}
+		if err := json.Unmarshal(buf.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if doc.Total != len(wantIDs) || len(doc.Criteria) != len(wantIDs) {
+			t.Fatalf("sort=%s expected %d items, got total=%d len=%d", sortBy, len(wantIDs), doc.Total, len(doc.Criteria))
+		}
+		for i, want := range wantIDs {
+			if doc.Criteria[i]["id"] != want {
+				t.Fatalf("sort=%s idx=%d expected %s, got %v", sortBy, i, want, doc.Criteria[i]["id"])
+			}
+		}
+	}
+
+	assertOrder("id", 0, "cr-a", "cr-b", "cr-c")
+	assertOrder("name", 2, "cr-a", "cr-c")
+	assertOrder("agent", 0, "cr-a", "cr-c", "cr-b")
+	assertOrder("type", 0, "cr-a", "cr-c", "cr-b")
+}
