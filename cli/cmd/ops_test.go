@@ -594,3 +594,49 @@ func TestAlertRulesOrderDescAndValidation(t *testing.T) {
 		t.Fatalf("expected descending ID [ar-3, ar-2, ar-1], got %+v", doc.Rules)
 	}
 }
+
+func TestAlertsListMetricAndSearchFilters(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"total": 3,
+			"alerts": [
+				{"id":"al-1","agent_name":"planner","metric":"cost","severity":"high","resolved":false,"message":"Budget spike on loop"},
+				{"id":"al-2","agent_name":"coder","metric":"latency","severity":"medium","resolved":false,"message":"Slow tool timeout"},
+				{"id":"al-3","agent_name":"planner","metric":"cost","severity":"low","resolved":true,"message":"Nominal check"}
+			]
+		}`))
+	}))
+	defer srv.Close()
+	setupTestConfig(t, srv.URL)
+
+	var metricBuf bytes.Buffer
+	if err := writeAlertsListWithFilter(&metricBuf, alertsListOptions{Metric: "COST", AsJSON: true}); err != nil {
+		t.Fatal(err)
+	}
+	var metricDoc struct {
+		Total  int                      `json:"total"`
+		Alerts []map[string]interface{} `json:"alerts"`
+	}
+	if err := json.Unmarshal(metricBuf.Bytes(), &metricDoc); err != nil {
+		t.Fatal(err)
+	}
+	if metricDoc.Total != 2 || metricDoc.Alerts[0]["id"] != "al-1" || metricDoc.Alerts[1]["id"] != "al-3" {
+		t.Fatalf("unexpected metric-filtered alerts: %+v", metricDoc)
+	}
+
+	var searchBuf bytes.Buffer
+	if err := writeAlertsListWithFilter(&searchBuf, alertsListOptions{Metric: "cost", Search: "SPIKE", AsJSON: true}); err != nil {
+		t.Fatal(err)
+	}
+	var searchDoc struct {
+		Total  int                      `json:"total"`
+		Alerts []map[string]interface{} `json:"alerts"`
+	}
+	if err := json.Unmarshal(searchBuf.Bytes(), &searchDoc); err != nil {
+		t.Fatal(err)
+	}
+	if searchDoc.Total != 1 || searchDoc.Alerts[0]["id"] != "al-1" {
+		t.Fatalf("unexpected search-filtered alerts: %+v", searchDoc)
+	}
+}

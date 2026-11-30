@@ -375,6 +375,8 @@ var alertsCmd = &cobra.Command{
 var (
 	alertsListAgent            string
 	alertsListSeverity         string
+	alertsListMetric           string
+	alertsListSearch           string
 	alertsListUnresolved       bool
 	alertsListLimit            int
 	alertsListOffset           int
@@ -398,16 +400,17 @@ var alertsListCmd = &cobra.Command{
 	Short: "List triggered alert events",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return writeAlertsListWithOptions(
-			os.Stdout,
-			alertsListAgent,
-			alertsListSeverity,
-			alertsListUnresolved,
-			alertsListLimit,
-			alertsListOffset,
-			alertsListJSON,
-			alertsListExitCode,
-		)
+		return writeAlertsListWithFilter(os.Stdout, alertsListOptions{
+			Agent:          alertsListAgent,
+			Severity:       alertsListSeverity,
+			Metric:         alertsListMetric,
+			Search:         alertsListSearch,
+			UnresolvedOnly: alertsListUnresolved,
+			Limit:          alertsListLimit,
+			Offset:         alertsListOffset,
+			AsJSON:         alertsListJSON,
+			ExitCode:       alertsListExitCode,
+		})
 	},
 }
 
@@ -455,6 +458,8 @@ var alertsResolveCmd = &cobra.Command{
 func init() {
 	alertsListCmd.Flags().StringVar(&alertsListAgent, "agent", "", "Filter by agent name")
 	alertsListCmd.Flags().StringVar(&alertsListSeverity, "severity", "", "Filter alerts by severity (case-insensitive)")
+	alertsListCmd.Flags().StringVar(&alertsListMetric, "metric", "", "Filter alerts by metric (case-insensitive)")
+	alertsListCmd.Flags().StringVarP(&alertsListSearch, "search", "q", "", "Filter alerts by keyword across id, agent, metric, severity, or message")
 	alertsListCmd.Flags().BoolVar(&alertsListUnresolved, "unresolved", false, "Only show unresolved alerts")
 	alertsListCmd.Flags().IntVar(&alertsListLimit, "limit", 50, "Maximum number of alerts")
 	alertsListCmd.Flags().IntVar(&alertsListOffset, "offset", 0, "Offset into alert results")
@@ -479,30 +484,66 @@ func init() {
 	alertsCmd.AddCommand(alertsResolveCmd)
 }
 
+type alertsListOptions struct {
+	Agent          string
+	Severity       string
+	Metric         string
+	Search         string
+	UnresolvedOnly bool
+	Limit          int
+	Offset         int
+	AsJSON         bool
+	ExitCode       bool
+}
+
 func writeAlertsList(w io.Writer, agent, severity string, unresolvedOnly bool, limit, offset int, asJSON bool) error {
 	return writeAlertsListWithOptions(w, agent, severity, unresolvedOnly, limit, offset, asJSON, false)
 }
 
 func writeAlertsListWithOptions(w io.Writer, agent, severity string, unresolvedOnly bool, limit, offset int, asJSON, exitCode bool) error {
-	params := url.Values{}
-	if agent != "" {
-		params.Set("agent_name", agent)
+	return writeAlertsListWithFilter(w, alertsListOptions{
+		Agent:          agent,
+		Severity:       severity,
+		UnresolvedOnly: unresolvedOnly,
+		Limit:          limit,
+		Offset:         offset,
+		AsJSON:         asJSON,
+		ExitCode:       exitCode,
+	})
+}
+
+func alertMatchesSearch(a map[string]interface{}, needle string) bool {
+	for _, field := range []string{"id", "agent_name", "metric", "severity", "message"} {
+		if strings.Contains(strings.ToLower(strVal(a, field)), needle) {
+			return true
+		}
 	}
-	if unresolvedOnly {
+	return false
+}
+
+func writeAlertsListWithFilter(w io.Writer, opts alertsListOptions) error {
+	params := url.Values{}
+	if opts.Agent != "" {
+		params.Set("agent_name", opts.Agent)
+	}
+	if opts.UnresolvedOnly {
 		params.Set("resolved", "false")
 	}
-	if limit > 0 {
-		params.Set("limit", strconv.Itoa(limit))
+	if opts.Limit > 0 {
+		params.Set("limit", strconv.Itoa(opts.Limit))
 	}
-	if offset > 0 {
-		params.Set("offset", strconv.Itoa(offset))
+	if opts.Offset > 0 {
+		params.Set("offset", strconv.Itoa(opts.Offset))
 	}
 	body, err := doJSONRequest(http.MethodGet, "/api/alerts", params, nil)
 	if err != nil {
 		return err
 	}
-	severityFilter := strings.TrimSpace(severity)
-	if asJSON && severityFilter == "" && !exitCode {
+	severityFilter := strings.TrimSpace(opts.Severity)
+	metricFilter := strings.TrimSpace(opts.Metric)
+	searchFilter := strings.ToLower(strings.TrimSpace(opts.Search))
+	hasClientFilter := severityFilter != "" || metricFilter != "" || searchFilter != ""
+	if opts.AsJSON && !hasClientFilter && !opts.ExitCode {
 		return printRawJSON(w, body)
 	}
 	var payload struct {
@@ -511,23 +552,30 @@ func writeAlertsListWithOptions(w io.Writer, agent, severity string, unresolvedO
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
 		fmt.Fprintln(w, string(body))
-		if exitCode {
+		if opts.ExitCode {
 			return fmt.Errorf("%w: invalid alerts payload", errTriggeredAlertsFound)
 		}
 		return nil
 	}
 	filtered := payload.Alerts
-	if severityFilter != "" {
+	if hasClientFilter {
 		filtered = make([]map[string]interface{}, 0, len(payload.Alerts))
 		for _, a := range payload.Alerts {
-			if strings.EqualFold(strVal(a, "severity"), severityFilter) {
-				filtered = append(filtered, a)
+			if severityFilter != "" && !strings.EqualFold(strVal(a, "severity"), severityFilter) {
+				continue
 			}
+			if metricFilter != "" && !strings.EqualFold(strVal(a, "metric"), metricFilter) {
+				continue
+			}
+			if searchFilter != "" && !alertMatchesSearch(a, searchFilter) {
+				continue
+			}
+			filtered = append(filtered, a)
 		}
 	}
 	out := &output.Writer{Out: w, Err: os.Stderr}
-	if asJSON {
-		if severityFilter == "" {
+	if opts.AsJSON {
+		if !hasClientFilter {
 			if err := printRawJSON(w, body); err != nil {
 				return err
 			}
@@ -539,7 +587,7 @@ func writeAlertsListWithOptions(w io.Writer, agent, severity string, unresolvedO
 				return err
 			}
 		}
-		if exitCode && len(filtered) > 0 {
+		if opts.ExitCode && len(filtered) > 0 {
 			return fmt.Errorf("%w (%d alert(s))", errTriggeredAlertsFound, len(filtered))
 		}
 		return nil
@@ -560,7 +608,7 @@ func writeAlertsListWithOptions(w io.Writer, agent, severity string, unresolvedO
 		})
 	}
 	out.PrintTable([]string{"ID", "AGENT", "METRIC", "SEVERITY", "RESOLVED", "MESSAGE"}, rows)
-	if exitCode {
+	if opts.ExitCode {
 		return fmt.Errorf("%w (%d alert(s))", errTriggeredAlertsFound, len(filtered))
 	}
 	return nil
